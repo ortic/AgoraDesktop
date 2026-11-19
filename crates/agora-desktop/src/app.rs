@@ -12,6 +12,7 @@ use agora_core::api::{ChatDetail, ChatSummary, Client, LoginStart, LoginState, M
 use agora_core::bridge::{Bridge, BridgeEvent};
 use agora_core::config::{self, Config, Paths};
 use agora_core::protocol::{Call, Policy, Wanted, WorkspaceInfo};
+use agora_core::tools::checkpoints::Changed;
 use agora_core::tools::{ApprovalRequest, Approver, ConnectorState, Decision, Host, HostEvent};
 use serde_json::Value;
 
@@ -44,6 +45,10 @@ pub enum Event {
     /// `running`, `stopped` or `removed`
     Container(Result<&'static str, String>),
     Notice(String),
+    /// The answers of a chat whose file changes can be undone.
+    Changed(String, Vec<Changed>),
+    /// File changes were undone (a line per file).
+    Undone(Result<Vec<String>, String>),
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -137,6 +142,11 @@ pub struct State {
     pub notice: Option<String>,
     pub settings_open: bool,
     pub confirm_delete: Option<(String, String)>,
+    /// answers of the open chat whose file changes can be undone
+    pub changed: Vec<Changed>,
+    /// the answer whose file changes are about to be undone, and the files concerned
+    pub confirm_undo: Option<(String, Vec<String>)>,
+    pub undoing: bool,
     pub theme: String,
     pub browser_path: String,
     pub browser_headless: bool,
@@ -395,8 +405,33 @@ impl App {
         let title = self.s.chats.iter().find(|c| c.id == id).map(|c| c.title.clone()).unwrap_or_default();
         self.s.chat = OpenChat { id: Some(id.to_string()), title, loading: true, ..Default::default() };
         self.s.md.clear();
+        self.s.changed.clear();
+        self.load_changed();
         let id = id.to_string();
         self.spawn(move || Event::Chat(id.clone(), client.chat(&id).map_err(|e| e.to_string())));
+    }
+
+    /// Finds out which answers of the open chat changed files (for "Undo").
+    pub fn load_changed(&mut self) {
+        let Some(chat) = self.s.chat.id.clone() else { return };
+        let host = self.host.clone();
+        self.spawn(move || Event::Changed(chat.clone(), host.changed(&chat)));
+    }
+
+    /// Asks before undoing the file changes of `message` and the answers after it.
+    pub fn ask_undo(&mut self, message: &str) {
+        let Some(at) = self.s.changed.iter().position(|c| c.message == message) else { return };
+        let mut paths: Vec<String> = self.s.changed[at..].iter().flat_map(|c| c.paths.iter().cloned()).collect();
+        paths.sort();
+        paths.dedup();
+        self.s.confirm_undo = Some((message.to_string(), paths));
+    }
+
+    pub fn undo(&mut self, message: &str) {
+        let Some(chat) = self.s.chat.id.clone() else { return };
+        let (host, message) = (self.host.clone(), message.to_string());
+        self.s.undoing = true;
+        self.spawn(move || Event::Undone(host.undo(&chat, &message)));
     }
 
     pub fn delete_chat(&mut self, id: &str) {
@@ -425,7 +460,7 @@ impl App {
         if !code && !browser && connectors.is_empty() {
             return None;
         }
-        Some(Wanted { code, browser, connectors, workspace: if code { self.s.workspace.clone() } else { None } })
+        Some(Wanted { code, browser, connectors, workspace: if code { self.host.workspace_info().or_else(|| self.s.workspace.clone()) } else { None } })
     }
 
     pub fn send(&mut self) {
@@ -686,6 +721,7 @@ impl App {
             Event::FolderPicked(Some(path)) => self.open_workspace(&path.display().to_string()),
             Event::FolderPicked(None) => {}
             Event::Workspace(path, Ok(info)) => {
+                self.load_changed();
                 self.s.workspace = Some(info);
                 self.s.workspace_path = path.clone();
                 self.cfg.open_workspace(&path);
@@ -705,6 +741,19 @@ impl App {
             }
             Event::Container(Err(e)) => self.s.container = Container::Failed(e),
             Event::Notice(text) => self.s.notice = Some(text),
+            Event::Changed(chat, changed) => {
+                if self.s.chat.id.as_deref() == Some(&chat) {
+                    self.s.changed = changed;
+                }
+            }
+            Event::Undone(result) => {
+                self.s.undoing = false;
+                self.s.notice = Some(match result {
+                    Ok(lines) => format!("Undone: {}.", lines.join("; ")),
+                    Err(e) => format!("The changes couldn't be undone: {e}"),
+                });
+                self.load_changed();
+            }
         }
     }
 
@@ -745,6 +794,11 @@ impl App {
                 self.s.activity.truncate(40);
             }
             BridgeEvent::CallFinished { id, status } => {
+                // a call that ended while its question was open (stopped, timed out) needs no answer
+                self.s.approvals.retain(|(r, _)| r.call_id != id);
+                if self.s.activity.iter().any(|a| a.id == id && a.feature == "code") {
+                    self.load_changed();
+                }
                 if let Some(a) = self.s.activity.iter_mut().find(|a| a.id == id) {
                     if a.feature == "code" && self.s.container == Container::Starting {
                         self.s.container = Container::Running;

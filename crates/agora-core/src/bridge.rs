@@ -219,7 +219,8 @@ fn session(
                             let _ = progress_out.send(json!({ "type": "progress", "id": id, "text": text }));
                         }
                     };
-                    let result = host.run(&call, &CallCtx { id: &call.id, cancel: &cancel, progress: &progress });
+                    let result =
+                        host.run(&call, &CallCtx { id: &call.id, chat: &call.chat_id, message: &call.message_id, cancel: &cancel, progress: &progress });
                     cancels.lock().expect("cancels").remove(&call.id);
                     let _ =
                         out.send(json!({ "type": "result", "id": call.id, "content": result.content, "isError": result.is_error, "status": result.status }));

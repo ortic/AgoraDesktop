@@ -87,7 +87,13 @@ fn signed_in() -> State {
         connection: Connection::Online,
         policy: policy(),
         workspace_path: "/home/ada/work/shop-api".into(),
-        workspace: Some(WorkspaceInfo { name: "shop-api".into(), image: "mcr.microsoft.com/devcontainers/rust:1".into(), summary: None }),
+        workspace: Some(WorkspaceInfo {
+            name: "shop-api".into(),
+            image: "mcr.microsoft.com/devcontainers/rust:1".into(),
+            summary: None,
+            instructions: None,
+            memory: None,
+        }),
         recent_workspaces: vec!["/home/ada/work/shop-api".into(), "/home/ada/work/website".into()],
         container: Container::Running,
         connectors: vec![
@@ -128,6 +134,9 @@ fn conversation() -> OpenChat {
         duration_ms: Some(41_300),
         parts: vec![
             json!({ "type": "reasoning", "text": "The test probably depends on timing…" }),
+            json!({ "type": "agent", "id": "g1", "description": "Find the flaky tests", "prompt": "Search tests/ for sleeps.", "status": "done", "steps": 7, "output": "tests/login.rs sleeps 50 ms before checking the session." }),
+            json!({ "type": "tool", "id": "t0", "agent": "g1", "feature": "code", "tool": "search_files", "input": { "pattern": "sleep\\(" }, "status": "done", "output": "tests/login.rs:22" }),
+            json!({ "type": "compaction", "id": "c1", "status": "done" }),
             json!({ "type": "tool", "id": "t1", "feature": "code", "tool": "search_files", "input": { "pattern": "fn login_", "glob": "*.rs" }, "status": "done", "output": "tests/login.rs:14:async fn login_expires_session() {" }),
             json!({ "type": "tool", "id": "t2", "feature": "code", "tool": "read_file", "input": { "path": "tests/login.rs" }, "status": "done", "output": "…" }),
             json!({ "type": "tool", "id": "t3", "feature": "code", "tool": "edit_file", "input": { "path": "tests/login.rs", "old": "sleep(Duration::from_millis(50)).await;", "new": "clock.advance(Duration::from_secs(61));" }, "status": "done", "output": "Edited tests/login.rs (around line 22)." }),
@@ -162,6 +171,7 @@ fn chat_with_tools() {
     for dark in [true, false] {
         let mut s = signed_in();
         s.chat = conversation();
+        s.changed = vec![agora_core::tools::checkpoints::Changed { message: "a1".into(), paths: vec!["tests/login.rs".into()] }];
         s.activity = VecDeque::from(vec![
             Activity { id: "t5".into(), feature: "code".into(), summary: "git push origin fix/login-test".into(), status: "denied".into() },
             Activity { id: "t4".into(), feature: "code".into(), summary: "cargo test --test login -- --test-threads 8".into(), status: "ok".into() },

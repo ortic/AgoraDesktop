@@ -22,11 +22,12 @@ pub struct Policy {
 pub struct General {
     pub max_tool_calls: u32,
     pub tool_timeout_secs: u64,
+    pub subagents: bool,
 }
 
 impl Default for General {
     fn default() -> Self {
-        General { max_tool_calls: 60, tool_timeout_secs: 600 }
+        General { max_tool_calls: 60, tool_timeout_secs: 600, subagents: true }
     }
 }
 
@@ -184,6 +185,12 @@ pub struct WorkspaceInfo {
     pub image: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    /// the project's instructions for models (AGENTS.md or CLAUDE.md) and the person's own
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    /// the project's notes from earlier sessions (`.agora/memory.md`)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory: Option<String>,
 }
 
 #[cfg(test)]

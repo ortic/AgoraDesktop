@@ -385,6 +385,33 @@ impl App {
             }
             return;
         }
+        if let Some((message, paths)) = self.s.confirm_undo.clone() {
+            let mut close = false;
+            egui::Modal::new(egui::Id::new("undo-changes")).show(&ctx, |ui| {
+                ui.set_width(420.0);
+                ui.label(RichText::new("Undo the file changes from this answer on?").strong());
+                ui.weak("These files go back to what they held before the answer. Changes you made to them yourself since then are lost; what commands changed stays.");
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical().id_salt("undo-files").max_height(220.0).show(ui, |ui| {
+                    for p in &paths {
+                        ui.label(RichText::new(p).monospace());
+                    }
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Undo").clicked() {
+                        self.undo(&message);
+                        close = true;
+                    }
+                    if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        close = true;
+                    }
+                });
+            });
+            if close {
+                self.s.confirm_undo = None;
+            }
+        }
         if let Some((id, title)) = self.s.confirm_delete.clone() {
             let mut close = false;
             egui::Modal::new(egui::Id::new("delete-chat")).show(&ctx, |ui| {

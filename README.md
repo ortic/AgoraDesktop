@@ -12,6 +12,21 @@ what only a program on the computer can do for a model:
   your computer (a program the app starts, or a local URL) give the model your local apps and
   resources.
 
+For longer work on code:
+
+- **Project instructions.** `AGENTS.md` (or else `CLAUDE.md`) at the project root is given to the
+  model with every message, and so is `instructions.md` in the app's settings folder: your own
+  instructions for every project.
+- **Project notes.** The model keeps what is worth knowing next time in `.agora/memory.md` in
+  the project, and gets it back in later sessions. It is a file like any other: read it, edit
+  it, commit it or ignore it.
+- **Undo.** Before the model writes or edits a file, the app keeps what it held. "Undo file
+  changes" under an answer puts the files back as they were before that answer (and the ones
+  after it). What commands change is not covered; use git for that.
+- **Sub-agents and long sessions** happen on the server: a model can hand parts of the work to
+  sub-agents, reads run at the same time, and a conversation that outgrows the model's context
+  is summarized and continues.
+
 **Administrators decide all of it.** Nothing is available until it is granted in Agora
 (*Administration → Desktop*): who may sign in with the app at all, who gets code, who gets the
 browser, and each connector, for everyone or for groups. Allowed container images, allowed and
@@ -93,6 +108,7 @@ agora-agent login https://agora.example.com
 agora-agent status
 agora-agent ask --workspace ~/work/shop-api --yes "Run the tests and fix what fails"
 agora-agent serve
+agora-agent undo --workspace ~/work/shop-api    # put back the files the last answer changed
 ```
 
 Without `--yes`, calls the policy wants confirmed are declined.
@@ -133,11 +149,32 @@ whose model follows a script in the prompt; the test's comment says what it need
 
 ## Not there yet
 
+- Plan mode and task lists, hooks, skills, background commands, live command output for the
+  model, images as tool input
+
 - Installers and packages (cargo-packager, as DbCraft does), an app icon
 - Editing and branching of earlier messages, attachments, the knowledge toggle (use the web app)
 - Screenshots of pages for the model; the browser works on text
 - Syntax highlighting in code blocks
 - Windows and macOS were compiled by CI at best: the app was developed and run on Linux
+
+## Known weaknesses
+
+Found in a review, not fixed yet:
+
+- The browser is driven through a debugging port on localhost. Other programs on the computer,
+  and on Docker Desktop a dev container with network access, can reach it and drive the browser
+  outside the policy. Until this uses a pipe, don't grant code with network and the browser
+  together to people who open untrusted projects.
+- A project's `postCreateCommand` runs when its container is created, without asking, even when
+  the policy says commands are confirmed.
+- Sites are checked after a page has loaded, in the main tab only: redirects and new tabs can
+  reach a blocked site for a moment, and the confirmation for a click names only the element's
+  number.
+- Turning container network off, or withdrawing a feature, doesn't stop a container or command
+  that is already running; containers keep running after sign-out.
+- A command's output is not bounded while it runs; signing out while the server is
+  unreachable can hang.
 
 ## License
 

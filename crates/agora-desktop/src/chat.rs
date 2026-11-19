@@ -64,16 +64,23 @@ impl App {
         }
         let streaming = self.s.chat.streaming.clone();
         let messages = std::mem::take(&mut self.s.chat.messages);
+        let mut undo = None;
         for m in &messages {
             if m.role == "user" {
                 user_message(ui, m);
             } else {
                 let live = streaming.as_deref() == Some(m.id.as_str());
-                assistant_message(ui, &mut self.s.md, m, live);
+                let files = self.s.changed.iter().find(|c| c.message == m.id).map_or(0, |c| c.paths.len());
+                if assistant_message(ui, &mut self.s.md, m, live, files, streaming.is_none() && !self.s.undoing) {
+                    undo = Some(m.id.clone());
+                }
             }
             ui.add_space(14.0);
         }
         self.s.chat.messages = messages;
+        if let Some(id) = undo {
+            self.ask_undo(&id);
+        }
         if streaming.as_deref() == Some("") {
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -272,7 +279,10 @@ fn user_message(ui: &mut Ui, m: &Message) {
     });
 }
 
-fn assistant_message(ui: &mut Ui, md: &mut markdown::Cache, m: &Message, live: bool) {
+/// An answer. `files`: how many files it changed that can be put back; returns whether the
+/// person asked for that.
+fn assistant_message(ui: &mut Ui, md: &mut markdown::Cache, m: &Message, live: bool, files: usize, may_undo: bool) -> bool {
+    let mut undo = false;
     let id = egui::Id::new(("msg", &m.id));
     for (n, part) in m.parts.iter().enumerate() {
         part_ui(ui, id.with(n), part, live);
@@ -290,7 +300,7 @@ fn assistant_message(ui: &mut Ui, md: &mut markdown::Cache, m: &Message, live: b
         } else {
             ui.spinner();
         }
-        return;
+        return false;
     }
     if let Some(e) = &m.error {
         ui.colored_label(ui.visuals().error_fg_color, e);
@@ -316,7 +326,15 @@ fn assistant_message(ui: &mut Ui, md: &mut markdown::Cache, m: &Message, live: b
         if !m.content.is_empty() && ui.small_button("Copy").on_hover_text("Copy the answer").clicked() {
             ui.ctx().copy_text(m.content.clone());
         }
+        if files > 0 {
+            let label = if files == 1 { "Undo the file change".to_string() } else { format!("Undo {files} file changes") };
+            let hint = "Puts the files this answer wrote or edited back as they were before it. What commands changed isn't covered.";
+            if ui.add_enabled(may_undo, egui::Button::new(label).small()).on_hover_text(hint).clicked() {
+                undo = true;
+            }
+        }
     });
+    undo
 }
 
 fn thousands(n: i64) -> String {
@@ -353,7 +371,7 @@ fn part_ui(ui: &mut Ui, id: egui::Id, part: &Value, live: bool) {
                 |ui| {
                     for r in &results {
                         let (title, url) = (r["title"].as_str().unwrap_or_default(), r["url"].as_str().unwrap_or_default());
-                        ui.hyperlink_to(if title.is_empty() { url } else { title }, url);
+                        web_link(ui, if title.is_empty() { url } else { title }, url);
                     }
                     if let Some(e) = part["error"].as_str() {
                         ui.colored_label(ui.visuals().error_fg_color, e);
@@ -365,11 +383,59 @@ fn part_ui(ui: &mut Ui, id: egui::Id, part: &Value, live: bool) {
             ui.horizontal(|ui| {
                 ui.add(Icon::Globe.mono(ui.visuals().weak_text_color()));
                 ui.label(RichText::new("Read").weak());
-                ui.hyperlink_to(if text("title").is_empty() { text("url") } else { text("title") }, text("url"));
+                web_link(ui, if text("title").is_empty() { text("url") } else { text("title") }, text("url"));
+            });
+        }
+        "tool" if part["agent"].is_string() => {
+            // a sub-agent's call: set in under it
+            ui.horizontal(|ui| {
+                ui.add_space(18.0);
+                ui.vertical(|ui| tool_part(ui, id, part, live));
             });
         }
         "tool" => tool_part(ui, id, part, live),
+        "agent" => {
+            let status = text("status");
+            let steps = part["steps"].as_u64().unwrap_or(0);
+            let about = match status {
+                "running" if live => format!("working… {steps} steps"),
+                "running" => "interrupted".to_string(),
+                "done" => format!("{steps} steps"),
+                "stopped" => "stopped".to_string(),
+                _ => "failed".to_string(),
+            };
+            theme::card(ui.visuals()).inner_margin(egui::Margin::symmetric(8, 5)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                egui::CollapsingHeader::new(format!("Sub-agent: {} — {about}", text("description"))).id_salt(id).show(ui, |ui| {
+                    ui.label(RichText::new(clip(text("prompt"), 2000)).weak());
+                    if !text("output").is_empty() {
+                        output_block(ui, id.with("out"), text("output"), false);
+                    }
+                    if !text("error").is_empty() {
+                        ui.colored_label(ui.visuals().error_fg_color, clip(text("error"), 600));
+                    }
+                });
+            });
+            ui.add_space(3.0);
+        }
+        "compaction" => {
+            let line = match text("status") {
+                "running" if live => "Summarizing the conversation to make room…",
+                "done" => "The earlier conversation was summarized to make room.",
+                _ => "The conversation could not be summarized.",
+            };
+            ui.label(RichText::new(line).small().weak());
+        }
         _ => {}
+    }
+}
+
+/// A link that opens in the person's browser: web addresses only, whatever a result claims.
+fn web_link(ui: &mut Ui, label: &str, url: &str) {
+    if url.starts_with("https://") || url.starts_with("http://") {
+        ui.hyperlink_to(label, url);
+    } else {
+        ui.label(label);
     }
 }
 

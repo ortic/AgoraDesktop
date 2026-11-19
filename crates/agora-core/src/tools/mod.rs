@@ -3,6 +3,7 @@
 //! confirmed).
 
 pub mod browser;
+pub mod checkpoints;
 pub mod code;
 pub mod mcp;
 
@@ -41,6 +42,9 @@ impl ToolOutput {
 /// What a running call can use.
 pub struct CallCtx<'a> {
     pub id: &'a str,
+    /// the chat and the answer the call belongs to
+    pub chat: &'a str,
+    pub message: &'a str,
     /// set when the answer was stopped
     pub cancel: &'a AtomicBool,
     /// output so far, shown in the chat while the tool runs
@@ -217,8 +221,9 @@ impl Host {
     pub fn open_workspace(&self, folder: &Path) -> Result<WorkspaceInfo, String> {
         let policy = self.policy();
         let code = policy.code.as_ref().ok_or("Code development isn't enabled for your account.")?;
-        let ws = code::Workspace::open(folder, code)?;
-        let info = WorkspaceInfo { name: ws.name.clone(), image: ws.image.clone(), summary: Some(ws.summary()).filter(|s| !s.is_empty()) };
+        let mut ws = code::Workspace::open(folder, code)?;
+        ws.checkpoints = Some(self.paths.data_dir.join("checkpoints").join(&ws.container));
+        let info = self.info(&ws);
         *self.workspace.lock().expect("workspace") = Some(ws);
         Ok(info)
     }
@@ -233,7 +238,41 @@ impl Host {
 
     /// What the server is told about the open project.
     pub fn workspace_info(&self) -> Option<WorkspaceInfo> {
-        self.workspace().map(|ws| WorkspaceInfo { name: ws.name.clone(), image: ws.image.clone(), summary: Some(ws.summary()).filter(|s| !s.is_empty()) })
+        self.workspace().map(|ws| self.info(&ws))
+    }
+
+    /// The person's own instructions for models, for every project: a file they may write.
+    pub fn personal_instructions(&self) -> std::path::PathBuf {
+        self.paths.config_dir.join("instructions.md")
+    }
+
+    fn info(&self, ws: &code::Workspace) -> WorkspaceInfo {
+        WorkspaceInfo {
+            name: ws.name.clone(),
+            image: ws.image.clone(),
+            summary: Some(ws.summary()).filter(|s| !s.is_empty()),
+            instructions: ws.instructions(Some(&self.personal_instructions())),
+            memory: ws.memory(),
+        }
+    }
+
+    /// The answers of `chat` that changed files of the open project (what can be undone).
+    pub fn changed(&self, chat: &str) -> Vec<checkpoints::Changed> {
+        self.workspace().map(|ws| ws.changed(chat)).unwrap_or_default()
+    }
+
+    /// Puts the project's files back as they were before the answer `message` of `chat` (and
+    /// the answers after it) changed them.
+    pub fn undo(&self, chat: &str, message: &str) -> Result<Vec<String>, String> {
+        let policy = self.policy();
+        let code = policy.code.as_ref().ok_or("Code development isn't enabled for your account.")?;
+        let ws = {
+            let mut guard = self.workspace.lock().expect("workspace");
+            let ws = guard.as_mut().ok_or("No project folder is open.")?;
+            ws.ensure(code, &|line| (self.events)(HostEvent::Workspace(line.trim_end().to_string())))?;
+            ws.clone()
+        };
+        ws.undo(chat, message)
     }
 
     /// Starts the project's container now (the app's "Start" button).
@@ -444,7 +483,7 @@ mod tests {
     fn nothing_runs_without_the_policy() {
         let (h, _) = host(Decision::Allow);
         let cancel = AtomicBool::new(false);
-        let ctx = CallCtx { id: "1", cancel: &cancel, progress: &|_| {} };
+        let ctx = CallCtx { id: "1", chat: "chat", message: "m", cancel: &cancel, progress: &|_| {} };
         for (f, t) in [("code", "run_command"), ("browser", "browser_navigate"), ("connector", "x"), ("other", "x")] {
             let out = h.run(&call(f, t, json!({})), &ctx);
             assert!(out.is_error, "{f} ran without being granted");
@@ -456,7 +495,7 @@ mod tests {
         let (h, approver) = host(Decision::Deny);
         h.set_policy(Policy { desktop: true, code: Some(Default::default()), ..Default::default() });
         let cancel = AtomicBool::new(false);
-        let ctx = CallCtx { id: "1", cancel: &cancel, progress: &|_| {} };
+        let ctx = CallCtx { id: "1", chat: "chat", message: "m", cancel: &cancel, progress: &|_| {} };
         let out = h.run(&call("code", "run_command", json!({ "command": "rm -rf /" })), &ctx);
         assert_eq!(out.status, "denied");
         assert_eq!(approver.1.lock().unwrap().as_slice(), ["Run a command in the dev container"]);

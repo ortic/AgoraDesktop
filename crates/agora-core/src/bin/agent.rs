@@ -21,6 +21,7 @@ const USAGE: &str = "agora-agent: Agora Desktop without a window
   agora-agent status                  who is signed in and what the organization allows
   agora-agent serve [options]         stay connected and run tools for chats started elsewhere
   agora-agent ask [options] <prompt>  send one prompt and print the answer
+  agora-agent undo --workspace <dir>  put back the files the last answer wrote or edited there
 
 Options:
   --workspace <folder>   the project folder for code tools (default: none)
@@ -137,6 +138,26 @@ fn run(args: &[String]) -> Result<(), String> {
             let policy = client.policy().map_err(|e| e.to_string())?;
             println!("{} at {} ({})", me.user.map(|u| u.name).unwrap_or_default(), cfg.server, me.organization);
             print_policy(&policy);
+            Ok(())
+        }
+        "undo" => {
+            let o = options(&args[1..])?;
+            let folder = o.workspace.ok_or("undo needs --workspace <folder>")?;
+            let client = client(&paths, &cfg).ok_or("not signed in: agora-agent login <server-url>")?;
+            let host = Host::new(paths.clone(), Arc::new(Flag(false)), |e| {
+                if let HostEvent::Workspace(line) = e {
+                    eprintln!("[dev container] {line}");
+                }
+            });
+            let mut policy = client.policy().map_err(|e| e.to_string())?;
+            // only the project is needed here
+            policy.connectors.clear();
+            host.set_policy(policy);
+            host.open_workspace(&folder)?;
+            let (chat, message) = host.workspace().and_then(|ws| ws.last_changed()).ok_or("no file changes are kept for this project")?;
+            for line in host.undo(&chat, &message)? {
+                println!("{line}");
+            }
             Ok(())
         }
         "serve" | "ask" => {

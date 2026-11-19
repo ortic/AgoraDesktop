@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use super::checkpoints::{Before, Checkpoints};
 use super::{CallCtx, ToolOutput};
 use crate::protocol::CodePolicy;
 
@@ -24,6 +25,25 @@ const MOUNT: &str = "/workspace";
 const SKIPPED: &[&str] = &[".git", "node_modules", "target", "dist", "build", ".venv", "venv", "__pycache__", ".next", ".cache", "vendor"];
 const MAX_FILE_BYTES: usize = 2_000_000;
 const MAX_OUTPUT_CHARS: usize = 30_000;
+/// The project's instructions for models: the first of these at its root.
+pub const INSTRUCTION_FILES: &[&str] = &["AGENTS.md", "CLAUDE.md"];
+/// Where a project keeps its notes for models between sessions.
+pub const MEMORY_FILE: &str = ".agora/memory.md";
+const MAX_INSTRUCTION_BYTES: usize = 24_000;
+const MAX_MEMORY_BYTES: usize = 8_000;
+
+/// The text of `name` in `folder`, when it is a file that really lies inside the folder (a link
+/// out of the project isn't followed) — at most `max` bytes of it.
+fn read_inside(folder: &Path, name: &str, max: usize) -> Option<String> {
+    let path = folder.join(name).canonicalize().ok()?;
+    if !path.starts_with(folder) || !path.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path).ok()?.take(max as u64).read_to_end(&mut bytes).ok()?;
+    let text = String::from_utf8_lossy(&bytes).trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
 
 /// What a project's devcontainer.json asks for (the part this app honours).
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -142,6 +162,8 @@ pub struct Workspace {
     /// this user and group of the computer afterwards
     owner: Option<(u32, u32)>,
     started: bool,
+    /// where what files held before a model changed them is kept (undo)
+    pub checkpoints: Option<PathBuf>,
 }
 
 impl Workspace {
@@ -175,6 +197,7 @@ impl Workspace {
             owner: None,
             dev,
             started: false,
+            checkpoints: None,
         })
     }
 
@@ -197,12 +220,92 @@ impl Workspace {
         if self.folder.join(".git").exists() {
             found.push("a git repository");
         }
-        let docs: Vec<&str> = ["README.md", "CLAUDE.md", "AGENTS.md", "CONTRIBUTING.md"].into_iter().filter(|f| self.folder.join(f).exists()).collect();
+        let docs: Vec<&str> = ["README.md", "CONTRIBUTING.md"].into_iter().filter(|f| self.folder.join(f).exists()).collect();
         let mut s = if found.is_empty() { String::new() } else { format!("Found at the root: {}.", found.join(", ")) };
         if !docs.is_empty() {
             s.push_str(&format!(" Read {} first for how the project works.", docs.join(", ")));
         }
         s.trim().to_string()
+    }
+
+    /// The instructions for models: the project's (AGENTS.md, else CLAUDE.md) and the person's
+    /// own for every project (`personal`, a file of the app).
+    pub fn instructions(&self, personal: Option<&Path>) -> Option<String> {
+        let mut parts = Vec::new();
+        if let Some(text) = personal.and_then(|p| std::fs::read_to_string(p).ok()).map(|t| t.trim().to_string()).filter(|t| !t.is_empty()) {
+            parts.push(format!(
+                "# The user's own instructions (for all their projects)\n\n{}",
+                text.chars().take(MAX_INSTRUCTION_BYTES / 3).collect::<String>()
+            ));
+        }
+        if let Some((name, text)) = INSTRUCTION_FILES.iter().find_map(|n| read_inside(&self.folder, n, MAX_INSTRUCTION_BYTES).map(|t| (n, t))) {
+            parts.push(format!("# {name} (at the project root)\n\n{text}"));
+        }
+        (!parts.is_empty()).then(|| parts.join("\n\n"))
+    }
+
+    /// The project's notes from earlier sessions.
+    pub fn memory(&self) -> Option<String> {
+        read_inside(&self.folder, MEMORY_FILE, MAX_MEMORY_BYTES)
+    }
+
+    fn kept(&self) -> Option<Checkpoints> {
+        self.checkpoints.clone().map(Checkpoints::new)
+    }
+
+    /// Keeps what `path` holds now, before the answer `ctx` belongs to changes it.
+    fn keep(&self, path: &str, ctx: &CallCtx) {
+        let Some(cp) = self.kept().filter(|_| !ctx.message.is_empty()) else { return };
+        let script = format!("[ -e \"$1\" ] || exit 4; [ -f \"$1\" ] || exit 5; head -c {} -- \"$1\"", MAX_FILE_BYTES + 1);
+        let before = self.sh(&script, &[path], None);
+        let before = match &before {
+            Ok((_, _, 4)) => Before::Missing,
+            Ok((bytes, _, 0)) if bytes.len() <= MAX_FILE_BYTES => Before::Content(bytes),
+            _ => Before::Unknown,
+        };
+        if let Err(e) = cp.record(ctx.chat, ctx.message, path, before) {
+            tracing::warn!("the earlier content of {path} couldn't be kept for undo: {e}");
+        }
+    }
+
+    /// The answers of `chat` that changed files here.
+    pub fn changed(&self, chat: &str) -> Vec<super::checkpoints::Changed> {
+        self.kept().map(|cp| cp.changed(chat)).unwrap_or_default()
+    }
+
+    /// The chat and answer that changed files here last.
+    pub fn last_changed(&self) -> Option<(String, String)> {
+        self.kept().and_then(|cp| cp.latest())
+    }
+
+    /// Puts the files back as they were before the answer `message` (and the later answers of
+    /// its chat) changed them. Returns a line per file. The container must be running.
+    pub fn undo(&self, chat: &str, message: &str) -> Result<Vec<String>, String> {
+        let cp = self.kept().ok_or("Nothing was kept for this project.")?;
+        let plan = cp.plan(chat, message);
+        if plan.is_empty() {
+            return Err("There are no file changes to undo for this answer.".into());
+        }
+        let mut lines = Vec::new();
+        for r in plan {
+            match (r.content, r.lost) {
+                (Some(bytes), _) => {
+                    self.write_bytes(&r.path, &bytes)?;
+                    lines.push(format!("Restored {}", r.path));
+                }
+                (None, false) => {
+                    let (_, err, code) = self.sh("rm -f -- \"$1\"", &[&r.path], None)?;
+                    if code != 0 {
+                        return Err(format!("{}: {}", r.path, clean_error(&err, "can't be removed")));
+                    }
+                    lines.push(format!("Removed {} (it was new)", r.path));
+                }
+                (None, true) => lines.push(format!("Left {} as it is (its earlier content wasn't kept)", r.path)),
+            }
+        }
+        cp.forget(chat, message);
+        self.fix_owner();
+        Ok(lines)
     }
 
     /// Makes sure the container runs (creates or restarts it). `progress` gets status lines.
@@ -438,8 +541,8 @@ impl Workspace {
         let result = match tool {
             "list_files" => self.list_files(text("path"), input["depth"].as_u64().unwrap_or(2)),
             "read_file" => self.read_file(text("path"), input["offset"].as_u64().unwrap_or(1), input["limit"].as_u64().unwrap_or(800)),
-            "write_file" => self.write_file(text("path"), text("content")),
-            "edit_file" => self.edit_file(text("path"), text("old"), text("new"), input["replaceAll"].as_bool().unwrap_or(false)),
+            "write_file" => self.write_file(text("path"), text("content"), ctx),
+            "edit_file" => self.edit_file(text("path"), text("old"), text("new"), input["replaceAll"].as_bool().unwrap_or(false), ctx),
             "search_files" => self.search_files(text("pattern"), text("path"), text("glob")),
             "run_command" => {
                 let command = text("command").trim();
@@ -540,16 +643,17 @@ impl Workspace {
         Ok(())
     }
 
-    fn write_file(&self, path: &str, content: &str) -> Result<String, String> {
+    fn write_file(&self, path: &str, content: &str, ctx: &CallCtx) -> Result<String, String> {
         let path = rel(path);
         if path == "." {
             return Err("Give the file's path.".into());
         }
+        self.keep(&path, ctx);
         self.write_bytes(&path, content.as_bytes())?;
         Ok(format!("Wrote {path} ({} lines).", content.lines().count()))
     }
 
-    fn edit_file(&self, path: &str, old: &str, new: &str, all: bool) -> Result<String, String> {
+    fn edit_file(&self, path: &str, old: &str, new: &str, all: bool, ctx: &CallCtx) -> Result<String, String> {
         let path = rel(path);
         if old.is_empty() {
             return Err("`old` is empty: give the text to replace (or use write_file for a new file).".into());
@@ -569,6 +673,7 @@ impl Workspace {
             _ => {}
         }
         let updated = if all { text.replace(old, new) } else { text.replacen(old, new, 1) };
+        self.keep(&path, ctx);
         self.write_bytes(&path, updated.as_bytes())?;
         let line = text[..text.find(old).unwrap_or(0)].lines().count().max(1);
         Ok(if count > 1 { format!("Replaced {count} occurrences in {path}.") } else { format!("Edited {path} (around line {line}).") })

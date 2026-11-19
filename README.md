@@ -23,9 +23,11 @@ For longer work on code:
 - **Undo.** Before the model writes or edits a file, the app keeps what it held. "Undo file
   changes" under an answer puts the files back as they were before that answer (and the ones
   after it). What commands change is not covered; use git for that.
-- **Long-running commands.** The model can start a command in the background (a dev server, a
-  watcher), read what it prints while it runs, and end it. Output of ordinary commands shows
-  in the chat as it is printed.
+- **Command output while it runs.** You see a command's output in the chat as it is printed,
+  and so does the model: after 30 seconds (or when the output matches a pattern it waits for)
+  it gets what was printed so far while the command goes on, so it can end a build that has
+  already failed or carry on once a server is up. Commands can also be started in the
+  background (dev servers, watchers) and read later.
 - **Images and PDFs.** Attach them to a message (the Attach button, or drop them on the window);
   the model can also read image and PDF files of the project. Needs a model that reads images.
 - **Slash commands.** Type `/` in the message box: `/help`, `/new`, `/compact`, `/undo`,

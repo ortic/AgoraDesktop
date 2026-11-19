@@ -25,6 +25,8 @@ const MOUNT: &str = "/workspace";
 const SKIPPED: &[&str] = &[".git", "node_modules", "target", "dist", "build", ".venv", "venv", "__pycache__", ".next", ".cache", "vendor"];
 const MAX_FILE_BYTES: usize = 2_000_000;
 const MAX_OUTPUT_CHARS: usize = 30_000;
+/// How long a command is waited for before the model gets its output so far.
+const DEFAULT_CHECK_SECS: u64 = 30;
 /// The largest image or PDF a model is shown.
 const MAX_MEDIA_BYTES: usize = 4_500_000;
 /// The project's instructions for models: the first of these at its root.
@@ -546,7 +548,10 @@ impl Workspace {
             return self.read_media(&rel(text("path")), kind);
         }
         let result = match tool {
-            "command_output" => self.command_output(text("id"), input["waitSecs"].as_u64().unwrap_or(0).min(60), ctx.cancel),
+            "command_output" => match pattern(text("until")) {
+                Ok(re) => self.command_output(text("id"), input["waitSecs"].as_u64().unwrap_or(0).min(120), re.as_ref(), ctx),
+                Err(e) => Err(e),
+            },
             "stop_command" => self.stop_command(text("id")),
             "list_files" => self.list_files(text("path"), input["depth"].as_u64().unwrap_or(2)),
             "read_file" => self.read_file(text("path"), input["offset"].as_u64().unwrap_or(1), input["limit"].as_u64().unwrap_or(800)),
@@ -558,17 +563,13 @@ impl Workspace {
                 if command.is_empty() {
                     return ToolOutput::error("The command is empty.");
                 }
-                if input["background"].as_bool().unwrap_or(false) {
-                    return match self.start_background(command) {
-                        Ok(text) => ToolOutput::ok(text),
-                        Err(e) => ToolOutput::error(e),
-                    };
-                }
-                let limit = policy.command_timeout_secs.max(5);
-                let secs = input["timeoutSecs"].as_u64().unwrap_or(120).clamp(1, limit);
-                let run = self.exec(command, Duration::from_secs(secs), ctx.cancel, ctx.id, ctx.progress);
-                self.fix_owner();
-                return run.into_output(secs);
+                let until = match pattern(text("until")) {
+                    Ok(re) => re,
+                    Err(e) => return ToolOutput::error(e),
+                };
+                let limit = input["timeoutSecs"].as_u64().unwrap_or(120).clamp(1, policy.command_timeout_secs.max(5));
+                let check_after = input["checkAfterSecs"].as_u64().unwrap_or(DEFAULT_CHECK_SECS).clamp(1, limit);
+                return self.run_command(command, limit, check_after, until.as_ref(), input["background"].as_bool().unwrap_or(false), ctx);
             }
             other => Err(format!("Unknown tool {other}.")),
         };
@@ -715,73 +716,177 @@ impl Workspace {
         out
     }
 
-    /// Starts a command that keeps running (a dev server, a watcher); its output goes to a
-    /// file in the container, read with `command_output`.
-    fn start_background(&self, command: &str) -> Result<String, String> {
+    /// Starts `command` as a job of its own in the container: its output goes to a file there,
+    /// so it can be read while the command runs and after this call is over. `limit`: the
+    /// seconds after which it is stopped.
+    fn start_job(&self, command: &str, limit: Option<u64>) -> Result<String, String> {
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() % 100_000).unwrap_or(0);
         let id = format!("bg{stamp}x{}", NEXT.fetch_add(1, Ordering::SeqCst));
-        // a session of its own, so the whole command can be ended at once
-        let script = "f=/tmp/.agora-bg-$2; rm -f \"$f.exit\"; sh=sh; command -v bash >/dev/null 2>&1 && sh=bash; \
-             if command -v setsid >/dev/null 2>&1; then setsid $sh -c 'eval \"$1\"; echo $? > \"$2.exit\"' sh \"$1\" \"$f\" > \"$f.log\" 2>&1 < /dev/null & \
-             else nohup $sh -c 'eval \"$1\"; echo $? > \"$2.exit\"' sh \"$1\" \"$f\" > \"$f.log\" 2>&1 < /dev/null & fi; echo $! > \"$f.pid\"";
-        let (_, err, code) = self.sh(script, &[command, &id], None)?;
+        // a session of its own, so the whole command can be ended at once; `timeout` where the
+        // image has it
+        let script = "f=/tmp/.agora-bg-$2; rm -f \"$f.exit\"; sh=sh; command -v bash >/dev/null 2>&1 && sh='bash -l'; \
+             lim=''; [ -n \"$3\" ] && command -v timeout >/dev/null 2>&1 && lim=\"timeout -k 5 $3\"; \
+             run=nohup; command -v setsid >/dev/null 2>&1 && run=setsid; \
+             $run sh -c 'f=$1; shift; \"$@\"; echo $? > \"$f.exit\"' sh \"$f\" $lim $sh -c \"$1\" > \"$f.log\" 2>&1 < /dev/null & echo $! > \"$f.pid\"";
+        let limit = limit.map(|l| l.max(1).to_string()).unwrap_or_default();
+        let (_, err, code) = self.sh(script, &[command, &id, &limit], None)?;
         if code != 0 {
             return Err(format!("The command couldn't be started: {}", clean_error(&err, "unknown error")));
         }
-        Ok(format!("Started in the background as {id}. Read what it prints with command_output (id \"{id}\"), end it with stop_command."))
+        Ok(id)
     }
 
-    /// What a background command printed since the last call, and how it stands.
-    fn command_output(&self, id: &str, wait_secs: u64, cancel: &AtomicBool) -> Result<String, String> {
+    /// Reads what a job printed since the last read, for up to `wait`: until it ends, until
+    /// the new output matches `until`, or until the call is cancelled.
+    fn follow(&self, id: &str, wait: Duration, until: Option<&regex::Regex>, cancel: &AtomicBool, progress: &dyn Fn(&str)) -> Result<Followed, String> {
         static READ: std::sync::Mutex<Option<std::collections::HashMap<String, u64>>> = std::sync::Mutex::new(None);
-        let id = background_id(id)?;
+        const CHUNK: usize = 200_000;
+        const KEPT: usize = 600_000;
         let key = format!("{}/{id}", self.container);
-        let offset = READ.lock().expect("offsets").get_or_insert_with(Default::default).get(&key).copied().unwrap_or(0);
-        let status = "f=/tmp/.agora-bg-$1; [ -f \"$f.log\" ] || exit 4; wc -c < \"$f.log\"; \
-             if [ -f \"$f.exit\" ]; then echo \"exit $(cat \"$f.exit\")\"; elif kill -0 \"$(cat \"$f.pid\")\" 2>/dev/null; then echo running; else echo ended; fi";
+        let mut offset = READ.lock().expect("offsets").get_or_insert_with(Default::default).get(&key).copied().unwrap_or(0);
+        // the state first (read before the output, so nothing printed before the end is missed), then the new bytes
+        let script = format!(
+            "f=/tmp/.agora-bg-$1; [ -f \"$f.log\" ] || exit 4; \
+             if [ -f \"$f.exit\" ]; then echo \"exit $(cat \"$f.exit\")\"; elif kill -0 \"$(cat \"$f.pid\")\" 2>/dev/null; then echo running; else echo ended; fi; \
+             tail -c +\"$2\" \"$f.log\" | head -c {CHUNK}"
+        );
         let started = Instant::now();
-        let (size, state) = loop {
-            let (out, _, code) = self.sh(status, &[&id], None)?;
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut shown = 0usize;
+        let mut left_out = 0usize;
+        let mut matched = false;
+        let (state, cancelled) = loop {
+            let (out, _, code) = self.sh(&script, &[id, &(offset + 1).to_string()], None)?;
             if code == 4 {
-                return Err(format!("There is no background command {id} (any more)."));
+                return Err(format!("There is no command {id} (any more)."));
             }
-            let text = String::from_utf8_lossy(&out).to_string();
-            let mut lines = text.lines();
-            let size: u64 = lines.next().and_then(|l| l.trim().parse().ok()).unwrap_or(0);
-            let state = lines.next().unwrap_or("ended").trim().to_string();
-            if size > offset || state != "running" || started.elapsed() >= Duration::from_secs(wait_secs) || cancel.load(Ordering::SeqCst) {
-                break (size, state);
+            let line_end = out.iter().position(|b| *b == b'\n').unwrap_or(out.len());
+            let state = String::from_utf8_lossy(&out[..line_end]).trim().to_string();
+            let new = out.get(line_end + 1..).unwrap_or_default();
+            offset += new.len() as u64;
+            bytes.extend_from_slice(new);
+            // whole characters only
+            let upto = valid_prefix(&bytes);
+            if upto > shown {
+                let text = String::from_utf8_lossy(&bytes[shown..upto]);
+                progress(&text);
+                matched |= until.is_some_and(|re| re.is_match(&text));
+                shown = upto;
             }
-            std::thread::sleep(Duration::from_millis(500));
+            // a very long output keeps its beginning and its end
+            if bytes.len() > KEPT {
+                let cut = bytes.len() - KEPT;
+                bytes.drain(KEPT / 3..KEPT / 3 + cut);
+                shown -= cut;
+                left_out += cut;
+            }
+            let cancelled = cancel.load(Ordering::SeqCst);
+            let more = new.len() == CHUNK;
+            if !more && (state != "running" || matched || cancelled || started.elapsed() >= wait) {
+                break (state, cancelled);
+            }
+            if !more {
+                std::thread::sleep(Duration::from_millis(250));
+            }
         };
-        const CHUNK: u64 = 60_000;
-        let (bytes, _, _) = self.sh(&format!("tail -c +{} \"/tmp/.agora-bg-$1.log\" | head -c {CHUNK}", offset + 1), &[&id], None)?;
-        let read = offset + bytes.len() as u64;
-        READ.lock().expect("offsets").get_or_insert_with(Default::default).insert(key, read);
-        let mut text = middle_out(&String::from_utf8_lossy(&bytes), MAX_OUTPUT_CHARS);
+        READ.lock().expect("offsets").get_or_insert_with(Default::default).insert(key, offset);
+        let mut output = String::from_utf8_lossy(&bytes).to_string();
+        if left_out > 0 {
+            output = format!("[… {left_out} bytes in the middle left out …]\n{output}");
+        }
+        Ok(Followed {
+            output: middle_out(&output, MAX_OUTPUT_CHARS),
+            exit: state.strip_prefix("exit ").and_then(|c| c.trim().parse().ok()),
+            running: state == "running",
+            matched,
+            cancelled,
+        })
+    }
+
+    /// Runs a command and gives back what it printed. A command that is still running after
+    /// `check_after` isn't waited for: the model gets the output so far, the command goes on
+    /// (until `limit`), and `command_output` reads on.
+    fn run_command(&self, command: &str, limit: u64, check_after: u64, until: Option<&regex::Regex>, background: bool, ctx: &CallCtx) -> ToolOutput {
+        let id = match self.start_job(command, (!background).then_some(limit)) {
+            Ok(id) => id,
+            Err(e) => return ToolOutput::error(e),
+        };
+        if background {
+            return ToolOutput::ok(format!(
+                "Started in the background as {id}. Read what it prints with command_output (id \"{id}\"), end it with stop_command."
+            ));
+        }
+        // a command that isn't checked on before its time limit is waited for until the limit has ended it
+        let wait = if check_after >= limit { limit + 8 } else { check_after };
+        let run = match self.follow(&id, Duration::from_secs(wait), until, ctx.cancel, ctx.progress) {
+            Ok(r) => r,
+            Err(e) => return ToolOutput::error(e),
+        };
+        self.fix_owner();
+        let mut text = run.output.clone();
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
         }
-        if read < size {
-            text.push_str("[More output follows: ask again.]\n");
-        } else if bytes.is_empty() {
+        if run.cancelled && run.running {
+            let _ = self.stop_command(&id);
+            text.push_str("[Stopped by the user.]");
+            return ToolOutput::error(text);
+        }
+        if run.running {
+            text.push_str(&format!(
+                "[Still running as {id}{}. It goes on (it is stopped {limit} seconds after its start); read on with command_output (id \"{id}\", with waitSecs and until as needed) or end it with stop_command.]",
+                if run.matched { ": the output matched `until`" } else { "" }
+            ));
+            return ToolOutput::ok(text);
+        }
+        match run.exit {
+            // what `timeout` exits with
+            Some(124) => {
+                text.push_str(&format!("[Stopped after {limit} seconds. Give a longer timeoutSecs if the command needs it, or run it in the background.]"));
+                ToolOutput::error(text)
+            }
+            // a failing command is a result the model works with, not a failure of the tool
+            Some(c) => {
+                text.push_str(&format!("[exit code {c}]"));
+                ToolOutput::ok(text)
+            }
+            None => {
+                text.push_str("[The command ended without an exit code.]");
+                ToolOutput::error(text)
+            }
+        }
+    }
+
+    /// What a command printed since the model last saw its output, and how it stands.
+    fn command_output(&self, id: &str, wait_secs: u64, until: Option<&regex::Regex>, ctx: &CallCtx) -> Result<String, String> {
+        let id = background_id(id)?;
+        let run = self.follow(&id, Duration::from_secs(wait_secs), until, ctx.cancel, ctx.progress)?;
+        let mut text = run.output.clone();
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        if run.output.is_empty() {
             text.push_str("[No new output.]\n");
         }
-        text.push_str(&match state.strip_prefix("exit ") {
-            Some(code) => format!("[ended with exit code {}]", code.trim()),
-            None if state == "running" => "[still running]".to_string(),
-            None => "[ended]".to_string(),
+        text.push_str(&match (run.exit, run.running) {
+            (Some(124), _) => "[ended: stopped at its time limit]".to_string(),
+            (Some(code), _) => format!("[ended with exit code {code}]"),
+            (None, true) if run.matched => "[still running: the output matched `until`]".to_string(),
+            (None, true) => "[still running]".to_string(),
+            (None, false) => "[ended]".to_string(),
         });
         Ok(text)
     }
 
     fn stop_command(&self, id: &str) -> Result<String, String> {
         let id = background_id(id)?;
+        // everything in the command's session (field 6 of /proc/<pid>/stat), whatever process groups it made
         let script = "f=/tmp/.agora-bg-$1; [ -f \"$f.pid\" ] || exit 4; p=$(cat \"$f.pid\"); kill -0 \"$p\" 2>/dev/null || exit 5; \
-             kill -TERM -- \"-$p\" 2>/dev/null || kill -TERM \"$p\" 2>/dev/null; sleep 1; kill -KILL -- \"-$p\" 2>/dev/null || kill -KILL \"$p\" 2>/dev/null; true";
+             for sig in TERM KILL; do for s in /proc/[0-9]*/stat; do set -- $(cat \"$s\" 2>/dev/null); [ \"$6\" = \"$p\" ] && kill -$sig \"$1\" 2>/dev/null; done; \
+             kill -$sig \"$p\" 2>/dev/null; [ $sig = TERM ] && sleep 1; done; true";
         match self.sh(script, &[&id], None)?.2 {
-            4 => Err(format!("There is no background command {id}.")),
+            4 => Err(format!("There is no command {id}.")),
             5 => Ok(format!("{id} had already ended.")),
             _ => Ok(format!("Stopped {id}.")),
         }
@@ -814,6 +919,25 @@ impl Workspace {
     }
 }
 
+/// What following a command's output gave.
+struct Followed {
+    /// what it printed since the last read
+    output: String,
+    exit: Option<i32>,
+    running: bool,
+    /// the new output matched the pattern that was waited for
+    matched: bool,
+    cancelled: bool,
+}
+
+/// The pattern a model waits for in a command's output (`None` when it gave none).
+fn pattern(text: &str) -> Result<Option<regex::Regex>, String> {
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    regex::RegexBuilder::new(text).size_limit(1_000_000).build().map(Some).map_err(|e| format!("`until` isn't a valid regular expression: {e}"))
+}
+
 /// An id as `run_command` gives it to background commands (it becomes part of a file name).
 fn background_id(id: &str) -> Result<String, String> {
     let id = id.trim();
@@ -829,38 +953,6 @@ pub struct Exec {
     pub exit: Option<i32>,
     pub timed_out: bool,
     pub cancelled: bool,
-}
-
-impl Exec {
-    fn into_output(self, secs: u64) -> ToolOutput {
-        let mut text = middle_out(&self.output, MAX_OUTPUT_CHARS);
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
-        }
-        if self.cancelled {
-            text.push_str("[Stopped by the user.]");
-            return ToolOutput::error(text);
-        }
-        if self.timed_out {
-            text.push_str(&format!("[Stopped after {secs} seconds. Give a longer timeoutSecs if the command needs it, or run it in the background.]"));
-            return ToolOutput::error(text);
-        }
-        match self.exit {
-            Some(0) => {
-                text.push_str("[exit code 0]");
-                ToolOutput::ok(text)
-            }
-            Some(c) => {
-                text.push_str(&format!("[exit code {c}]"));
-                // a failing command is a result the model works with, not a failure of the tool
-                ToolOutput::ok(text)
-            }
-            None => {
-                text.push_str("[The command ended without an exit code.]");
-                ToolOutput::error(text)
-            }
-        }
-    }
 }
 
 /// Keeps the beginning and the end of a long output.

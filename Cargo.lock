@@ -142,6 +142,7 @@ dependencies = [
  "base64 0.22.1",
  "directories",
  "keyring",
+ "regex",
  "serde",
  "serde_json",
  "sha2",

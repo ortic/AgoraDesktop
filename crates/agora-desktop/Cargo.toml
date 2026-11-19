@@ -1,0 +1,31 @@
+[package]
+name = "agora-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Agora on your computer: chat with your organization's models and let them work on your code, your browser and your local tools"
+authors = ["Remo Laubacher"]
+
+[[bin]]
+name = "agora-desktop"
+path = "src/main.rs"
+
+[dependencies]
+agora-core.workspace = true
+anyhow.workspace = true
+eframe.workspace = true
+egui.workspace = true
+egui_extras.workspace = true
+pulldown-cmark = { version = "0.13", default-features = false }
+rfd.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+# Under WSLg the window opens through X11 (main.rs); eframe's winit.
+[target.'cfg(target_os = "linux")'.dependencies]
+winit = { version = "0.30", default-features = false, features = ["x11"] }
+
+[dev-dependencies]
+egui_kittest = { version = "0.36", features = ["eframe", "wgpu", "snapshot"] }

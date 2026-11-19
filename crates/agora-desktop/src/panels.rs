@@ -1,0 +1,499 @@
+//! Around the conversation: signing in, the list of chats, what this computer does for the
+//! model (project, browser, connectors), and the dialogs.
+
+use agora_core::tools::Decision;
+use egui::{Align, Layout, RichText, Ui};
+
+use crate::app::{App, Connection, Container};
+use crate::chat::diff_block;
+use crate::icons::{Icon, IconSize, icon_button, icon_text_button};
+use crate::theme;
+
+impl App {
+    // ---- signing in ----
+
+    pub fn signin_ui(&mut self, ui: &mut Ui) {
+        ui.add_space((ui.available_height() * 0.22).max(20.0));
+        ui.vertical_centered(|ui| {
+            ui.set_max_width(420.0);
+            ui.add(Icon::Sparkle.sized(ui, IconSize::Large));
+            ui.add_space(6.0);
+            ui.label(RichText::new("Agora Desktop").heading());
+            ui.add_space(2.0);
+            ui.weak("Sign in to your organization's Agora.");
+            ui.add_space(16.0);
+            if let Some(pending) = self.s.signin.pending.clone() {
+                ui.label("Confirm this code in the browser window that opened:");
+                ui.add_space(8.0);
+                ui.label(RichText::new(&pending.user_code).monospace().size(30.0).strong());
+                ui.add_space(8.0);
+                centered_row(ui, "signin-wait", |ui| {
+                    ui.spinner();
+                    ui.weak("Waiting for you to confirm…");
+                });
+                ui.add_space(8.0);
+                centered_row(ui, "signin-actions", |ui| {
+                    if ui.button("Open the page again").clicked() {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(&pending.verify_url));
+                    }
+                    if ui.button("Copy the link").clicked() {
+                        ui.ctx().copy_text(pending.verify_url.clone());
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.cancel_login();
+                    }
+                });
+                return;
+            }
+            let field = ui.add_enabled(
+                !self.s.signin.busy,
+                egui::TextEdit::singleline(&mut self.s.signin.server)
+                    .hint_text("agora.example.com")
+                    .desired_width(320.0)
+                    .margin(egui::Margin::symmetric(10, 7)),
+            );
+            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            ui.add_space(8.0);
+            if self.s.signin.busy {
+                ui.spinner();
+            } else if ui.add(egui::Button::new("Sign in with your browser").min_size(egui::vec2(200.0, 32.0))).clicked() || enter {
+                self.start_login();
+            }
+            if let Some(e) = &self.s.signin.error {
+                ui.add_space(10.0);
+                ui.colored_label(ui.visuals().error_fg_color, e);
+            }
+            ui.add_space(18.0);
+            ui.label(
+                RichText::new("What this app may do on your computer is decided by your organization's administrators and shown to you after signing in.")
+                    .small()
+                    .weak(),
+            );
+        });
+    }
+
+    // ---- the chats ----
+
+    pub fn chats_ui(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            if icon_text_button(ui, Icon::Plus, "New chat").clicked() {
+                self.new_chat();
+            }
+        });
+        ui.add_space(4.0);
+        let search = ui.add(egui::TextEdit::singleline(&mut self.s.search).hint_text("Search chats").desired_width(f32::INFINITY));
+        if search.changed() {
+            self.load_chats();
+        }
+        ui.add_space(6.0);
+        egui::Panel::bottom("account").frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(0, 6))).show(ui, |ui| self.account_ui(ui));
+        egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                if self.s.chats.is_empty() {
+                    ui.weak(if self.s.search.trim().is_empty() { "No chats yet." } else { "Nothing found." });
+                }
+                let mut open = None;
+                let mut delete = None;
+                let current = self.s.chat.id.clone();
+                for c in &self.s.chats {
+                    let selected = current.as_deref() == Some(c.id.as_str());
+                    let title = if c.pinned { format!("★ {}", c.title) } else { c.title.clone() };
+                    let row = ui.add_sized([ui.available_width(), 26.0], egui::Button::selectable(selected, RichText::new(title)).truncate().right_text(""));
+                    if row.clicked() {
+                        open = Some(c.id.clone());
+                    }
+                    row.context_menu(|ui| {
+                        if ui.button("Delete").clicked() {
+                            delete = Some((c.id.clone(), c.title.clone()));
+                            ui.close();
+                        }
+                    });
+                }
+                if let Some(id) = open {
+                    self.open_chat(&id);
+                }
+                if delete.is_some() {
+                    self.s.confirm_delete = delete;
+                }
+            });
+        });
+    }
+
+    fn account_ui(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.add(Icon::User.mono(ui.visuals().weak_text_color()));
+            let name = self.s.me.as_ref().and_then(|m| m.user.as_ref()).map(|u| u.name.clone()).unwrap_or_default();
+            ui.add(egui::Label::new(name).truncate());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if icon_button(ui, Icon::Settings, "Settings").clicked() {
+                    self.s.settings_open = true;
+                }
+            });
+        });
+    }
+
+    // ---- this computer ----
+
+    pub fn computer_ui(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("This computer").strong());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let (color, text, hint) = match &self.s.connection {
+                    Connection::Online => (theme::SUCCESS, "connected", format!("Connected to {}", self.s.server)),
+                    Connection::Connecting => (theme::WARN, "connecting…", format!("Connecting to {}", self.s.server)),
+                    Connection::Offline(reason) => (theme::DANGER, "offline", format!("No connection to {} ({reason}). Trying again.", self.s.server)),
+                };
+                ui.label(RichText::new(text).small().color(color)).on_hover_text(hint);
+            });
+        });
+        ui.label(RichText::new("What the model may use here, as your organization allows.").small().weak());
+        ui.add_space(6.0);
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            self.project_ui(ui);
+            ui.add_space(6.0);
+            self.browser_ui(ui);
+            ui.add_space(6.0);
+            self.connectors_ui(ui);
+            ui.add_space(6.0);
+            self.activity_ui(ui);
+        });
+    }
+
+    fn project_ui(&mut self, ui: &mut Ui) {
+        section(ui, Icon::Terminal, "Project", |ui| {
+            let Some(code) = self.s.policy.code.clone() else {
+                ui.label(RichText::new("Code development isn't enabled for your account.").small().weak());
+                return;
+            };
+            match self.s.workspace.clone() {
+                Some(ws) => {
+                    ui.label(RichText::new(&ws.name).strong()).on_hover_text(&self.s.workspace_path);
+                    ui.label(RichText::new(&self.s.workspace_path).small().weak());
+                    ui.horizontal(|ui| {
+                        ui.add(Icon::Container.image(ui));
+                        ui.add(egui::Label::new(RichText::new(&ws.image).small().monospace()).truncate())
+                            .on_hover_text("The dev container's image: from the project's devcontainer.json, or your organization's default");
+                    });
+                    let (color, text) = match &self.s.container {
+                        Container::Running => (theme::SUCCESS, "Container running".to_string()),
+                        Container::Starting => (theme::WARN, "Container starting…".to_string()),
+                        Container::Stopped => (ui.visuals().weak_text_color(), "Container stopped".to_string()),
+                        Container::Unknown => (ui.visuals().weak_text_color(), "Container starts when the model first needs it".to_string()),
+                        Container::Failed(e) => (ui.visuals().error_fg_color, e.clone()),
+                    };
+                    ui.label(RichText::new(text).small().color(color));
+                    for line in &self.s.container_log {
+                        ui.add(egui::Label::new(RichText::new(line).small().weak()).truncate());
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if matches!(self.s.container, Container::Running) {
+                            if ui.small_button("Stop").clicked() {
+                                self.stop_container(false);
+                            }
+                        } else if ui.add_enabled(self.s.container != Container::Starting, egui::Button::new("Start").small()).clicked() {
+                            self.start_container();
+                        }
+                        if ui
+                            .small_button("Reset")
+                            .on_hover_text("Remove the container; it is created again from the image. The project folder isn't touched.")
+                            .clicked()
+                        {
+                            self.stop_container(true);
+                        }
+                        if ui.small_button("Close").on_hover_text("Close the project").clicked() {
+                            self.close_workspace();
+                        }
+                    });
+                }
+                None => {
+                    if let Some(e) = &self.s.workspace_error {
+                        ui.colored_label(ui.visuals().error_fg_color, e);
+                    } else {
+                        ui.label(RichText::new("Open a project folder to let the model work on its code. It runs in a dev container: the model sees that folder and nothing else of this computer.").small().weak());
+                    }
+                }
+            }
+            ui.horizontal(|ui| {
+                if icon_text_button(ui, Icon::FolderOpen, "Open folder…").clicked() {
+                    self.pick_folder();
+                }
+                let recent: Vec<String> =
+                    self.s.recent_workspaces.iter().filter(|p| **p != self.s.workspace_path || self.s.workspace.is_none()).cloned().collect();
+                if !recent.is_empty() {
+                    ui.menu_button("Recent", |ui| {
+                        for path in recent {
+                            let name = std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.clone());
+                            if ui.button(name).on_hover_text(&path).clicked() {
+                                self.open_workspace(&path);
+                                ui.close();
+                            }
+                        }
+                    });
+                }
+            });
+            let mut rules: Vec<String> = Vec::new();
+            rules.push(if code.approval == "auto" { "changes and commands run without asking".into() } else { "you confirm changes and commands".into() });
+            rules.push(if code.network { "containers have network access".into() } else { "containers have no network access".into() });
+            if code.images.iter().any(|i| !i.trim().is_empty()) {
+                rules.push(format!("images: {}", code.images.join(", ")));
+            }
+            ui.label(RichText::new(format!("Your organization: {}.", rules.join("; "))).small().weak());
+        });
+    }
+
+    fn browser_ui(&mut self, ui: &mut Ui) {
+        section(ui, Icon::Globe, "Browser", |ui| {
+            let Some(b) = self.s.policy.browser.clone() else {
+                ui.label(RichText::new("Browser automation isn't enabled for your account.").small().weak());
+                return;
+            };
+            ui.label(
+                RichText::new(
+                    "The model drives a browser window of its own, not your everyday browser: it has no access to your saved passwords or open tabs.",
+                )
+                .small()
+                .weak(),
+            );
+            let mut rules: Vec<String> = Vec::new();
+            rules.push(if b.approval == "auto" { "clicks and typing happen without asking".into() } else { "you confirm clicks and typing".into() });
+            if b.allowed_domains.iter().any(|d| !d.trim().is_empty()) {
+                rules.push(format!("only {}", b.allowed_domains.join(", ")));
+            }
+            if !b.blocked_domains.is_empty() {
+                rules.push(format!("never {}", b.blocked_domains.join(", ")));
+            }
+            ui.label(RichText::new(format!("Your organization: {}.", rules.join("; "))).small().weak());
+        });
+    }
+
+    fn connectors_ui(&mut self, ui: &mut Ui) {
+        section(ui, Icon::Plug, "Local connectors", |ui| {
+            if self.s.policy.connectors.is_empty() {
+                ui.label(RichText::new("Your organization hasn't set up local connectors for you.").small().weak());
+                return;
+            }
+            let mut restart = None;
+            for c in &self.s.policy.connectors {
+                let state = self.s.connectors.iter().find(|s| s.id == c.id);
+                ui.horizontal(|ui| {
+                    let (color, hint) = match state {
+                        Some(s) if s.status == "ready" => (theme::SUCCESS, format!("Running, {} tools", s.tools)),
+                        Some(s) if s.status == "failed" => (theme::DANGER, s.error.clone().unwrap_or_default()),
+                        _ => (theme::WARN, "Starting…".to_string()),
+                    };
+                    ui.label(RichText::new("●").color(color)).on_hover_text(&hint);
+                    ui.add(egui::Label::new(&c.name).truncate()).on_hover_text(c.description.clone().unwrap_or_default());
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if state.is_some_and(|s| s.status == "failed") && icon_button(ui, Icon::Refresh, "Start it again").clicked() {
+                            restart = Some(c.id.clone());
+                        }
+                        if let Some(s) = state.filter(|s| s.status == "ready") {
+                            ui.label(RichText::new(format!("{} tools", s.tools)).small().weak());
+                        }
+                    });
+                });
+                if let Some(e) = state.and_then(|s| s.error.as_ref()) {
+                    ui.label(RichText::new(e).small().color(ui.visuals().error_fg_color));
+                }
+            }
+            if let Some(id) = restart {
+                self.restart_connector(&id);
+            }
+        });
+    }
+
+    fn activity_ui(&mut self, ui: &mut Ui) {
+        if self.s.activity.is_empty() {
+            return;
+        }
+        section(ui, Icon::History, "Done on this computer", |ui| {
+            for a in self.s.activity.iter().take(12) {
+                ui.horizontal(|ui| {
+                    let icon = match a.feature.as_str() {
+                        "code" => Icon::Terminal,
+                        "browser" => Icon::Globe,
+                        _ => Icon::Plug,
+                    };
+                    ui.add(icon.mono(ui.visuals().weak_text_color()));
+                    let color = match a.status.as_str() {
+                        "ok" | "running" => ui.visuals().text_color(),
+                        "denied" => theme::WARN,
+                        _ => ui.visuals().error_fg_color,
+                    };
+                    ui.add(egui::Label::new(RichText::new(&a.summary).small().color(color)).truncate()).on_hover_text(format!("{} ({})", a.summary, a.status));
+                });
+            }
+            ui.label(RichText::new("Recorded for your organization, like the conversations.").small().weak());
+        });
+    }
+
+    // ---- dialogs ----
+
+    pub fn dialogs_ui(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        if let Some((request, _)) = self.s.approvals.front().cloned() {
+            let more = self.s.approvals.len() - 1;
+            let mut decision = None;
+            egui::Modal::new(egui::Id::new("approval")).show(&ctx, |ui| {
+                ui.set_width(560.0);
+                ui.horizontal(|ui| {
+                    let icon = match request.feature.as_str() {
+                        "code" => Icon::Terminal,
+                        "browser" => Icon::Globe,
+                        _ => Icon::Plug,
+                    };
+                    ui.add(icon.sized(ui, IconSize::Large));
+                    ui.label(RichText::new("The model wants to").weak());
+                });
+                ui.label(RichText::new(&request.title).strong().size(16.0));
+                ui.add_space(6.0);
+                if request.tool == "edit_file" {
+                    diff_block(ui, egui::Id::new("approval-diff"), &request.detail);
+                } else if !request.detail.trim().is_empty() {
+                    theme::code_frame(ui.visuals()).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        egui::ScrollArea::both().id_salt("approval-detail").max_height(300.0).show(ui, |ui| {
+                            ui.add(egui::Label::new(RichText::new(&request.detail).monospace()).extend());
+                        });
+                    });
+                }
+                if more > 0 {
+                    ui.label(RichText::new(format!("{more} more waiting")).small().weak());
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Allow").clicked() {
+                        decision = Some(Decision::Allow);
+                    }
+                    let what = match request.tool.as_str() {
+                        "run_command" => "commands",
+                        "write_file" | "edit_file" => "this kind of change",
+                        _ => "this",
+                    };
+                    if ui.button(format!("Allow {what} in this chat")).on_hover_text("Don't ask again for this tool until the chat ends").clicked() {
+                        decision = Some(Decision::AllowInChat);
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Decline").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            decision = Some(Decision::Deny);
+                        }
+                    });
+                });
+            });
+            if let Some(d) = decision {
+                self.decide(d);
+            }
+            return;
+        }
+        if let Some((id, title)) = self.s.confirm_delete.clone() {
+            let mut close = false;
+            egui::Modal::new(egui::Id::new("delete-chat")).show(&ctx, |ui| {
+                ui.set_width(380.0);
+                ui.label(RichText::new(format!("Delete “{title}”?")).strong());
+                ui.weak("It disappears from your chats. Your organization may keep it for its retention period.");
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Delete").clicked() {
+                        self.delete_chat(&id);
+                        close = true;
+                    }
+                    if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        close = true;
+                    }
+                });
+            });
+            if close {
+                self.s.confirm_delete = None;
+            }
+        }
+        if self.s.settings_open {
+            let mut close = false;
+            let mut sign_out = false;
+            let mut changed = false;
+            let modal = egui::Modal::new(egui::Id::new("settings")).show(&ctx, |ui| {
+                ui.set_width(460.0);
+                ui.label(RichText::new("Settings").heading());
+                ui.add_space(6.0);
+                let me = self.s.me.as_ref().and_then(|m| m.user.clone()).unwrap_or_default();
+                ui.label(format!("{} {}", me.name, me.email.map(|e| format!("({e})")).unwrap_or_default()));
+                ui.horizontal(|ui| {
+                    ui.weak(&self.s.server);
+                    if ui.link("Open in the browser").clicked() {
+                        self.open_in_browser("/");
+                    }
+                });
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.label("Appearance");
+                    for (value, label) in [("", "System"), ("light", "Light"), ("dark", "Dark")] {
+                        changed |= ui.selectable_value(&mut self.s.theme, value.to_string(), label).changed();
+                    }
+                });
+                ui.add_space(6.0);
+                ui.label("Browser for automation");
+                changed |= ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.s.browser_path)
+                            .hint_text("Chrome, Edge or Chromium, whichever is installed")
+                            .desired_width(f32::INFINITY),
+                    )
+                    .on_hover_text("Path of the browser's program, if the app shouldn't pick one")
+                    .lost_focus();
+                changed |= ui.checkbox(&mut self.s.browser_headless, "Without a window (you won't see what the model does in it)").changed();
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if icon_text_button(ui, Icon::SignOut, "Sign out").on_hover_text("Signs this computer out of Agora").clicked() {
+                            sign_out = true;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                ui.label(RichText::new(format!("Agora Desktop {}", env!("CARGO_PKG_VERSION"))).small().weak());
+            });
+            if changed {
+                self.apply_settings();
+            }
+            if sign_out {
+                self.sign_out(true, None);
+            } else if close || modal.should_close() {
+                self.s.settings_open = false;
+                self.apply_settings();
+            }
+        }
+    }
+}
+
+/// A row of widgets in the middle of the available width (its width is known from the frame
+/// before).
+fn centered_row(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
+    let id = ui.id().with(id);
+    let known: f32 = ui.data(|d| d.get_temp(id)).unwrap_or(0.0);
+    let pad = ((ui.available_width() - known) / 2.0).max(0.0);
+    let row = ui.horizontal(|ui| {
+        ui.add_space(pad);
+        let start = ui.cursor().left();
+        add(ui);
+        ui.min_rect().right() - start
+    });
+    if (row.inner - known).abs() > 0.5 {
+        ui.data_mut(|d| d.insert_temp(id, row.inner));
+        ui.ctx().request_repaint();
+    }
+}
+
+/// A titled card of the side panel.
+fn section(ui: &mut Ui, icon: Icon, title: &str, add: impl FnOnce(&mut Ui)) {
+    theme::card(ui.visuals()).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.add(icon.image(ui));
+            ui.label(RichText::new(title).strong());
+        });
+        ui.add_space(2.0);
+        add(ui);
+    });
+}

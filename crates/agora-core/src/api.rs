@@ -1,0 +1,372 @@
+//! The Agora server's REST API, as the app uses it: blocking calls, made on worker threads.
+
+use std::io::{BufRead, BufReader};
+use std::time::Duration;
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::protocol::{Policy, Wanted};
+
+#[derive(Debug, Clone)]
+pub struct ApiError {
+    /// HTTP status; 0 when the server wasn't reached.
+    pub status: u16,
+    pub message: String,
+}
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ApiError {}
+
+impl ApiError {
+    /// The token isn't accepted (any more): signed out, revoked, or the app was turned off for
+    /// the account.
+    pub fn unauthorized(&self) -> bool {
+        self.status == 401
+    }
+}
+
+pub type ApiResult<T> = Result<T, ApiError>;
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct User {
+    pub id: String,
+    pub email: Option<String>,
+    pub name: String,
+    pub role: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Me {
+    pub user: Option<User>,
+    pub organization: String,
+    pub notice: Option<String>,
+    pub web_search: bool,
+    pub default_model_id: Option<String>,
+    pub desktop: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Model {
+    pub id: String,
+    pub name: String,
+    pub model: String,
+    pub provider: String,
+    pub tools: bool,
+    pub web_search: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ChatSummary {
+    pub id: String,
+    pub title: String,
+    pub pinned: bool,
+    pub model_id: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Chat {
+    pub id: String,
+    pub title: String,
+    pub model_id: Option<String>,
+    pub leaf_id: Option<String>,
+    pub settings: Value,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Message {
+    pub id: String,
+    pub chat_id: String,
+    pub parent_id: Option<String>,
+    /// `user` or `assistant`
+    pub role: String,
+    pub content: String,
+    /// reasoning, searches, tool calls: what the answer shows besides its text
+    pub parts: Vec<Value>,
+    pub model_name: Option<String>,
+    /// `complete`, `streaming`, `error` or `stopped`
+    pub status: String,
+    pub error: Option<String>,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cost_usd: f64,
+    pub duration_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ChatDetail {
+    pub chat: Chat,
+    pub messages: Vec<Message>,
+    /// answers being written right now
+    pub live: Vec<String>,
+}
+
+/// A sign-in the person confirms in their browser.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LoginStart {
+    pub poll_token: String,
+    pub user_code: String,
+    pub verify_url: String,
+    pub expires_in: u64,
+    pub interval: u64,
+}
+
+#[derive(Debug, Clone)]
+pub enum LoginState {
+    Pending,
+    Denied,
+    Expired,
+    Approved { token: String, device_id: String, user: User },
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendMessage {
+    pub content: String,
+    pub parent_id: Option<String>,
+    pub model_id: Option<String>,
+    pub web_search: bool,
+    pub knowledge: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub desktop: Option<Wanted>,
+}
+
+#[derive(Clone)]
+pub struct Client {
+    pub server: String,
+    token: Option<String>,
+    agent: ureq::Agent,
+    /// without an overall timeout: answers stream for as long as they take
+    streaming: ureq::Agent,
+}
+
+fn agent(timeout: Option<Duration>) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(timeout)
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .http_status_as_error(false)
+        .user_agent(concat!("AgoraDesktop/", env!("CARGO_PKG_VERSION")))
+        .tls_config(ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier).build())
+        .build()
+        .into()
+}
+
+fn transport(server: &str, e: ureq::Error) -> ApiError {
+    let message = match e {
+        ureq::Error::Timeout(_) => format!("{server} took too long to answer"),
+        ureq::Error::HostNotFound => format!("{server} wasn't found: check the address"),
+        ureq::Error::ConnectionFailed => format!("{server} can't be reached"),
+        e => format!("{server}: {e}"),
+    };
+    ApiError { status: 0, message }
+}
+
+impl Client {
+    pub fn new(server: &str, token: Option<String>) -> Client {
+        Client { server: server.trim_end_matches('/').to_string(), token, agent: agent(Some(Duration::from_secs(60))), streaming: agent(None) }
+    }
+
+    pub fn token(&self) -> Option<&str> {
+        self.token.as_deref()
+    }
+
+    /// The address of the app's WebSocket.
+    pub fn ws_url(&self) -> String {
+        let base = if let Some(rest) = self.server.strip_prefix("https://") {
+            format!("wss://{rest}")
+        } else if let Some(rest) = self.server.strip_prefix("http://") {
+            format!("ws://{rest}")
+        } else {
+            self.server.clone()
+        };
+        format!("{base}/api/desktop/ws")
+    }
+
+    fn request(&self, agent: &ureq::Agent, method: &str, path: &str, body: Option<&Value>) -> ApiResult<ureq::http::Response<ureq::Body>> {
+        let url = format!("{}/api{path}", self.server);
+        let auth = self.token.as_ref().map(|t| format!("Bearer {t}"));
+        let res = match (method, body) {
+            ("GET", _) | ("DELETE", _) => {
+                let mut r = if method == "GET" { agent.get(&url) } else { agent.delete(&url) };
+                if let Some(a) = &auth {
+                    r = r.header("authorization", a);
+                }
+                r.call()
+            }
+            (m, body) => {
+                let mut r = match m {
+                    "PUT" => agent.put(&url),
+                    "PATCH" => agent.patch(&url),
+                    _ => agent.post(&url),
+                };
+                if let Some(a) = &auth {
+                    r = r.header("authorization", a);
+                }
+                r.header("content-type", "application/json").send(body.cloned().unwrap_or_else(|| json!({})).to_string())
+            }
+        };
+        let mut res = res.map_err(|e| transport(&self.server, e))?;
+        let status = res.status().as_u16();
+        if status >= 400 {
+            let text = res.body_mut().read_to_string().unwrap_or_default();
+            let message = serde_json::from_str::<Value>(&text).ok().and_then(|v| v["message"].as_str().map(String::from)).unwrap_or_else(|| {
+                if status == 404 && text.is_empty() { "this doesn't look like an Agora server".into() } else { format!("the server answered HTTP {status}") }
+            });
+            return Err(ApiError { status, message });
+        }
+        Ok(res)
+    }
+
+    fn json<T: DeserializeOwned>(&self, method: &str, path: &str, body: Option<&Value>) -> ApiResult<T> {
+        let mut res = self.request(&self.agent, method, path, body)?;
+        let text = res.body_mut().with_config().limit(64 * 1024 * 1024).read_to_string().map_err(|e| transport(&self.server, e))?;
+        let text = if text.trim().is_empty() { "null" } else { &text };
+        serde_json::from_str(text)
+            .map_err(|e| ApiError { status: 0, message: format!("{} answered something unexpected ({e}): is it an Agora server?", self.server) })
+    }
+
+    pub fn get<T: DeserializeOwned>(&self, path: &str) -> ApiResult<T> {
+        self.json("GET", path, None)
+    }
+
+    pub fn post<T: DeserializeOwned>(&self, path: &str, body: &Value) -> ApiResult<T> {
+        self.json("POST", path, Some(body))
+    }
+
+    pub fn patch<T: DeserializeOwned>(&self, path: &str, body: &Value) -> ApiResult<T> {
+        self.json("PATCH", path, Some(body))
+    }
+
+    pub fn delete(&self, path: &str) -> ApiResult<()> {
+        self.request(&self.agent, "DELETE", path, None).map(|_| ())
+    }
+
+    // ---- signing in ----
+
+    pub fn login_start(&self, device_name: &str) -> ApiResult<LoginStart> {
+        self.post("/desktop/login/start", &json!({ "deviceName": device_name, "platform": crate::platform(), "appVersion": crate::APP_VERSION }))
+    }
+
+    pub fn login_poll(&self, poll_token: &str) -> ApiResult<LoginState> {
+        let v: Value = self.post("/desktop/login/poll", &json!({ "pollToken": poll_token }))?;
+        Ok(match v["status"].as_str().unwrap_or_default() {
+            "approved" => LoginState::Approved {
+                token: v["token"].as_str().unwrap_or_default().to_string(),
+                device_id: v["deviceId"].as_str().unwrap_or_default().to_string(),
+                user: serde_json::from_value(v["user"].clone()).unwrap_or_default(),
+            },
+            "denied" => LoginState::Denied,
+            "expired" => LoginState::Expired,
+            _ => LoginState::Pending,
+        })
+    }
+
+    // ---- the account ----
+
+    pub fn me(&self) -> ApiResult<Me> {
+        self.get("/me")
+    }
+
+    pub fn policy(&self) -> ApiResult<Policy> {
+        self.get("/desktop/policy")
+    }
+
+    pub fn models(&self) -> ApiResult<Vec<Model>> {
+        self.get("/models")
+    }
+
+    /// Signs this device out on the server.
+    pub fn sign_out(&self, device_id: &str) -> ApiResult<()> {
+        self.delete(&format!("/me/devices/{device_id}"))
+    }
+
+    // ---- chats ----
+
+    pub fn chats(&self, search: &str) -> ApiResult<Vec<ChatSummary>> {
+        let q: String = url::form_urlencoded::byte_serialize(search.trim().as_bytes()).collect();
+        self.get(&format!("/chats?limit=200&q={q}"))
+    }
+
+    pub fn chat(&self, id: &str) -> ApiResult<ChatDetail> {
+        self.get(&format!("/chats/{id}"))
+    }
+
+    pub fn create_chat(&self, model_id: Option<&str>) -> ApiResult<Chat> {
+        self.post("/chats", &json!({ "modelId": model_id }))
+    }
+
+    pub fn rename_chat(&self, id: &str, title: &str) -> ApiResult<Chat> {
+        self.patch(&format!("/chats/{id}"), &json!({ "title": title }))
+    }
+
+    pub fn delete_chat(&self, id: &str) -> ApiResult<()> {
+        self.delete(&format!("/chats/{id}"))
+    }
+
+    pub fn stop(&self, message_id: &str) -> ApiResult<()> {
+        self.request(&self.agent, "POST", &format!("/messages/{message_id}/stop"), None).map(|_| ())
+    }
+
+    /// Sends a message and follows the answer: `on_event` gets each event of the stream
+    /// (`start`, `text`, `reasoning`, `part`, `title`, `done`, `end`) until it returns false.
+    pub fn send(&self, chat_id: &str, msg: &SendMessage, on_event: impl FnMut(&Value) -> bool) -> ApiResult<()> {
+        let body = serde_json::to_value(msg).unwrap_or_default();
+        self.events("POST", &format!("/chats/{chat_id}/messages"), Some(&body), on_event)
+    }
+
+    /// Follows an answer that is being written (after a restart of the app).
+    pub fn follow(&self, message_id: &str, on_event: impl FnMut(&Value) -> bool) -> ApiResult<()> {
+        self.events("GET", &format!("/messages/{message_id}/stream"), None, on_event)
+    }
+
+    fn events(&self, method: &str, path: &str, body: Option<&Value>, mut on_event: impl FnMut(&Value) -> bool) -> ApiResult<()> {
+        let res = self.request(&self.streaming, method, path, body)?;
+        let reader = BufReader::new(res.into_body().into_reader());
+        let mut data = String::new();
+        for line in reader.lines() {
+            let line = line.map_err(|e| ApiError { status: 0, message: format!("the connection to {} was lost: {e}", self.server) })?;
+            if let Some(d) = line.strip_prefix("data:") {
+                if !data.is_empty() {
+                    data.push('\n');
+                }
+                data.push_str(d.strip_prefix(' ').unwrap_or(d));
+            } else if line.is_empty() && !data.is_empty() {
+                let ev = serde_json::from_str::<Value>(&data);
+                data.clear();
+                if let Ok(ev) = ev {
+                    let end = ev["type"] == "end";
+                    if !on_event(&ev) || end {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn websocket_address() {
+        assert_eq!(Client::new("https://agora.example.com/", None).ws_url(), "wss://agora.example.com/api/desktop/ws");
+        assert_eq!(Client::new("http://127.0.0.1:8790", None).ws_url(), "ws://127.0.0.1:8790/api/desktop/ws");
+    }
+}

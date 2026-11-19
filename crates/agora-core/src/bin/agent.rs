@@ -1,0 +1,286 @@
+//! Agora Desktop without a window: signs this computer in to an Agora server and runs the
+//! tools the organization granted, e.g. on a build machine. Also sends single prompts
+//! (`agora-agent ask`), which is how the whole path is tested from a terminal.
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use agora_core::api::{Client, LoginState, SendMessage};
+use agora_core::bridge::{Bridge, BridgeEvent};
+use agora_core::config::{self, Config, Paths};
+use agora_core::protocol::{Policy, Wanted};
+use agora_core::tools::{ApprovalRequest, Approver, Decision, Host, HostEvent};
+
+const USAGE: &str = "agora-agent: Agora Desktop without a window
+
+  agora-agent login <server-url>      sign this computer in (confirm in the browser)
+  agora-agent logout                  sign it out
+  agora-agent status                  who is signed in and what the organization allows
+  agora-agent serve [options]         stay connected and run tools for chats started elsewhere
+  agora-agent ask [options] <prompt>  send one prompt and print the answer
+
+Options:
+  --workspace <folder>   the project folder for code tools (default: none)
+  --browser              let the answer use the browser
+  --connectors           let the answer use every local connector
+  --model <name>         model to ask (default: the server's default)
+  --yes                  approve what would be asked for (default: decline)
+";
+
+/// Without a window nobody can be asked: `--yes` approves, otherwise calls that need
+/// confirmation are declined.
+struct Flag(bool);
+
+impl Approver for Flag {
+    fn ask(&self, r: &ApprovalRequest, _: &AtomicBool) -> Decision {
+        eprintln!("{} {}\n{}", if self.0 { "approved (--yes):" } else { "declined (run with --yes to approve):" }, r.title, indent(&r.detail));
+        if self.0 { Decision::Allow } else { Decision::Deny }
+    }
+}
+
+fn indent(s: &str) -> String {
+    s.lines().take(20).map(|l| format!("    {l}")).collect::<Vec<_>>().join("\n")
+}
+
+fn main() {
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()))
+        .init();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let code = match run(&args) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("agora-agent: {e}");
+            1
+        }
+    };
+    std::process::exit(code);
+}
+
+#[derive(Default)]
+struct Options {
+    workspace: Option<PathBuf>,
+    browser: bool,
+    connectors: bool,
+    model: Option<String>,
+    yes: bool,
+    rest: Vec<String>,
+}
+
+fn options(args: &[String]) -> Result<Options, String> {
+    let mut o = Options::default();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--workspace" => o.workspace = Some(PathBuf::from(it.next().ok_or("--workspace needs a folder")?)),
+            "--model" => o.model = Some(it.next().ok_or("--model needs a name")?.clone()),
+            "--browser" => o.browser = true,
+            "--connectors" => o.connectors = true,
+            "--yes" => o.yes = true,
+            s if s.starts_with("--") => return Err(format!("unknown option {s}")),
+            _ => o.rest.push(a.clone()),
+        }
+    }
+    Ok(o)
+}
+
+fn run(args: &[String]) -> Result<(), String> {
+    let paths = Paths::detect().map_err(|e| e.to_string())?;
+    let mut cfg = Config::load(&paths);
+    let Some(command) = args.first() else {
+        print!("{USAGE}");
+        return Ok(());
+    };
+    match command.as_str() {
+        "login" => {
+            let server = config::normalize_server(args.get(1).ok_or("give the server's address")?);
+            let client = Client::new(&server, None);
+            let start = client.login_start(&agora_core::device_name()).map_err(|e| e.to_string())?;
+            println!("Open this page and confirm the code {}:\n\n  {}\n", start.user_code, start.verify_url);
+            let deadline = std::time::Instant::now() + Duration::from_secs(start.expires_in.max(60));
+            loop {
+                std::thread::sleep(Duration::from_secs(start.interval.clamp(1, 10)));
+                match client.login_poll(&start.poll_token).map_err(|e| e.to_string())? {
+                    LoginState::Pending if std::time::Instant::now() < deadline => {}
+                    LoginState::Pending | LoginState::Expired => return Err("the code expired before it was confirmed".into()),
+                    LoginState::Denied => return Err("the sign-in was refused".into()),
+                    LoginState::Approved { token, device_id, user } => {
+                        let kept = config::store_token(&paths, &server, &token).map_err(|e| e.to_string())?;
+                        cfg.server = server;
+                        cfg.device_id = device_id;
+                        cfg.user_name = user.name.clone();
+                        cfg.user_email = user.email.clone().unwrap_or_default();
+                        cfg.save(&paths).map_err(|e| e.to_string())?;
+                        println!("Signed in as {} (sign-in kept in: {kept}).", user.name);
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        "logout" => {
+            if let Some(client) = client(&paths, &cfg) {
+                let _ = client.sign_out(&cfg.device_id);
+            }
+            config::forget_token(&paths, &cfg.server);
+            cfg.device_id.clear();
+            cfg.save(&paths).map_err(|e| e.to_string())?;
+            println!("Signed out.");
+            Ok(())
+        }
+        "status" => {
+            let client = client(&paths, &cfg).ok_or("not signed in: agora-agent login <server-url>")?;
+            let me = client.me().map_err(|e| e.to_string())?;
+            let policy = client.policy().map_err(|e| e.to_string())?;
+            println!("{} at {} ({})", me.user.map(|u| u.name).unwrap_or_default(), cfg.server, me.organization);
+            print_policy(&policy);
+            Ok(())
+        }
+        "serve" | "ask" => {
+            let o = options(&args[1..])?;
+            let client = client(&paths, &cfg).ok_or("not signed in: agora-agent login <server-url>")?;
+            let host = Arc::new(Host::new(paths.clone(), Arc::new(Flag(o.yes)), |e| match e {
+                HostEvent::Workspace(line) => eprintln!("[dev container] {line}"),
+                HostEvent::Connectors(states) => {
+                    for s in states {
+                        eprintln!(
+                            "[connector] {}: {}{}",
+                            s.name,
+                            s.status,
+                            s.error.map(|e| format!(" ({e})")).unwrap_or_else(|| format!(", {} tools", s.tools))
+                        );
+                    }
+                }
+            }));
+            host.set_browser(&cfg.browser_path, cfg.browser_headless || std::env::var_os("AGORA_BROWSER_HEADLESS").is_some());
+            // the first policy and the connectors' tools must be at the server before a prompt goes out
+            let ready = Arc::new((Mutex::new(None::<Result<Policy, String>>), std::sync::Condvar::new()));
+            let seen = ready.clone();
+            let bridge = Bridge::start(client.ws_url(), client.token().unwrap_or_default().to_string(), host.clone(), move |e| {
+                let set = |v| {
+                    *seen.0.lock().unwrap() = Some(v);
+                    seen.1.notify_all();
+                };
+                match e {
+                    BridgeEvent::Policy(p) => set(Ok(p)),
+                    BridgeEvent::SignedOut(reason) => set(Err(reason)),
+                    BridgeEvent::Disconnected(reason) => eprintln!("[connection] lost: {reason}"),
+                    BridgeEvent::Connected => eprintln!("[connection] connected"),
+                    BridgeEvent::CallStarted(c) => eprintln!("[tool] {} {}", c.tool, short(&c.input.to_string(), 160)),
+                    BridgeEvent::CallFinished { status, .. } => eprintln!("[tool] → {status}"),
+                    BridgeEvent::Connecting => {}
+                }
+            });
+            let policy = {
+                let guard = ready.0.lock().unwrap();
+                let (guard, _) = ready.1.wait_timeout_while(guard, Duration::from_secs(30), |p| p.is_none()).unwrap();
+                guard.clone().ok_or("the server didn't answer")??
+            };
+            host.set_policy(policy.clone());
+            if let Some(folder) = &o.workspace {
+                let info = host.open_workspace(folder)?;
+                eprintln!("[project] {} in {}", info.name, info.image);
+            }
+            if command == "serve" {
+                print_policy(&policy);
+                eprintln!("Connected. Ctrl+C ends.");
+                loop {
+                    std::thread::sleep(Duration::from_secs(3600));
+                }
+            }
+            // connectors report their tools right after the policy arrives
+            std::thread::sleep(Duration::from_millis(if o.connectors { 1500 } else { 200 }));
+            let prompt = o.rest.join(" ");
+            if prompt.trim().is_empty() {
+                return Err("give a prompt".into());
+            }
+            let models = client.models().map_err(|e| e.to_string())?;
+            let model = match &o.model {
+                Some(name) => {
+                    Some(models.iter().find(|m| &m.name == name || &m.model == name || &m.id == name).ok_or(format!("no model called {name}"))?.id.clone())
+                }
+                None => None,
+            };
+            let chat = client.create_chat(model.as_deref()).map_err(|e| e.to_string())?;
+            let wanted = Wanted {
+                code: o.workspace.is_some(),
+                browser: o.browser,
+                connectors: if o.connectors { policy.connectors.iter().map(|c| c.id.clone()).collect() } else { vec![] },
+                workspace: host.workspace_info(),
+            };
+            let msg = SendMessage { content: prompt, parent_id: None, model_id: model, web_search: false, knowledge: false, desktop: Some(wanted) };
+            let failed = AtomicBool::new(false);
+            client
+                .send(&chat.id, &msg, |ev| {
+                    match ev["type"].as_str().unwrap_or_default() {
+                        "text" => {
+                            print!("{}", ev["d"].as_str().unwrap_or_default());
+                            let _ = std::io::stdout().flush();
+                        }
+                        "done" => {
+                            let m = &ev["message"];
+                            if let Some(e) = m["error"].as_str() {
+                                eprintln!("\n[error] {e}");
+                                failed.store(true, Ordering::SeqCst);
+                            }
+                            eprintln!("\n[{} · {} in / {} out tokens]", m["status"].as_str().unwrap_or_default(), m["inputTokens"], m["outputTokens"]);
+                        }
+                        _ => {}
+                    }
+                    true
+                })
+                .map_err(|e| e.to_string())?;
+            drop(bridge);
+            host.shutdown();
+            if failed.load(Ordering::SeqCst) { Err("the answer failed".into()) } else { Ok(()) }
+        }
+        "help" | "--help" | "-h" => {
+            print!("{USAGE}");
+            Ok(())
+        }
+        other => Err(format!("unknown command {other}\n\n{USAGE}")),
+    }
+}
+
+fn client(paths: &Paths, cfg: &Config) -> Option<Client> {
+    if !cfg.signed_in() {
+        return None;
+    }
+    Some(Client::new(&cfg.server, Some(config::load_token(paths, &cfg.server)?)))
+}
+
+fn short(s: &str, n: usize) -> String {
+    if s.chars().count() > n { s.chars().take(n).collect::<String>() + "…" } else { s.to_string() }
+}
+
+fn print_policy(p: &Policy) {
+    if !p.desktop {
+        println!("Agora Desktop isn't enabled for this account.");
+        return;
+    }
+    match &p.code {
+        Some(c) => println!(
+            "code: yes (default image {}, {}, network {})",
+            c.default_image,
+            if c.approval == "auto" { "runs without asking" } else { "asks before changes" },
+            if c.network { "on" } else { "off" }
+        ),
+        None => println!("code: no"),
+    }
+    match &p.browser {
+        Some(b) => println!(
+            "browser: yes ({})",
+            if b.allowed_domains.is_empty() { "any site not blocked".to_string() } else { format!("only {}", b.allowed_domains.join(", ")) }
+        ),
+        None => println!("browser: no"),
+    }
+    if p.connectors.is_empty() {
+        println!("local connectors: none");
+    }
+    for c in &p.connectors {
+        println!("local connector: {} ({})", c.name, c.kind);
+    }
+}

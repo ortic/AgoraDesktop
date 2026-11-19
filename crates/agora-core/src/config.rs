@@ -1,0 +1,169 @@
+//! Where the app keeps its settings, and the device token: in the OS keychain, or — where there
+//! is none (a Linux session without a secret service, WSL) — in a file only the user can read.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone)]
+pub struct Paths {
+    pub config_dir: PathBuf,
+    pub data_dir: PathBuf,
+}
+
+impl Paths {
+    /// `AGORA_DESKTOP_HOME` puts everything in one folder (tests, a second profile).
+    pub fn detect() -> Result<Paths> {
+        if let Some(home) = std::env::var_os("AGORA_DESKTOP_HOME").filter(|h| !h.is_empty()) {
+            let home = PathBuf::from(home);
+            return Ok(Paths { config_dir: home.join("config"), data_dir: home.join("data") });
+        }
+        let dirs = directories::ProjectDirs::from("com", "ortic", "agora-desktop").context("no home directory")?;
+        Ok(Paths { config_dir: dirs.config_dir().to_path_buf(), data_dir: dirs.data_local_dir().to_path_buf() })
+    }
+
+    pub fn config_file(&self) -> PathBuf {
+        self.config_dir.join("config.toml")
+    }
+
+    pub fn log_dir(&self) -> PathBuf {
+        self.data_dir.join("logs")
+    }
+
+    /// The profile of the browser the app drives (its own: not the person's everyday one).
+    pub fn browser_profile(&self) -> PathBuf {
+        self.data_dir.join("browser")
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Config {
+    /// The Agora server, e.g. `https://agora.example.com`.
+    pub server: String,
+    pub device_id: String,
+    /// Who is signed in (shown before the server answers).
+    pub user_name: String,
+    pub user_email: String,
+    /// The model new chats start with (id).
+    pub model: String,
+    /// The project folder open in the app.
+    pub workspace: String,
+    /// Folders opened before, newest first.
+    pub recent_workspaces: Vec<String>,
+    /// `dark`, `light` or `` (as the system).
+    pub theme: String,
+    /// The browser to drive (empty: Chrome, Edge or Chromium, whichever is found).
+    pub browser_path: String,
+    /// Run the automated browser without a window.
+    pub browser_headless: bool,
+}
+
+impl Config {
+    pub fn load(paths: &Paths) -> Config {
+        fs::read_to_string(paths.config_file()).ok().and_then(|s| toml::from_str(&s).ok()).unwrap_or_default()
+    }
+
+    pub fn save(&self, paths: &Paths) -> Result<()> {
+        fs::create_dir_all(&paths.config_dir)?;
+        let tmp = paths.config_file().with_extension("toml.tmp");
+        fs::write(&tmp, toml::to_string_pretty(self)?)?;
+        fs::rename(&tmp, paths.config_file())?;
+        Ok(())
+    }
+
+    pub fn signed_in(&self) -> bool {
+        !self.server.is_empty() && !self.device_id.is_empty()
+    }
+
+    pub fn open_workspace(&mut self, path: &str) {
+        self.workspace = path.to_string();
+        self.recent_workspaces.retain(|p| p != path);
+        if !path.is_empty() {
+            self.recent_workspaces.insert(0, path.to_string());
+            self.recent_workspaces.truncate(12);
+        }
+    }
+}
+
+/// `https://host/` → `https://host`; a bare host gets `https://`.
+pub fn normalize_server(input: &str) -> String {
+    let s = input.trim().trim_end_matches('/');
+    if s.is_empty() || s.contains("://") { s.to_string() } else { format!("https://{s}") }
+}
+
+const KEYCHAIN_SERVICE: &str = "agora-desktop";
+
+fn token_file(paths: &Paths) -> PathBuf {
+    paths.config_dir.join("credentials")
+}
+
+fn entry(server: &str) -> Option<keyring::Entry> {
+    keyring::Entry::new(KEYCHAIN_SERVICE, server).ok()
+}
+
+/// Stores the device token; returns where (`keychain` or the file's path).
+pub fn store_token(paths: &Paths, server: &str, token: &str) -> Result<String> {
+    if let Some(e) = entry(server)
+        && e.set_password(token).is_ok()
+        && e.get_password().ok().as_deref() == Some(token)
+    {
+        let _ = fs::remove_file(token_file(paths));
+        return Ok("keychain".into());
+    }
+    fs::create_dir_all(&paths.config_dir)?;
+    let file = token_file(paths);
+    write_private(&file, token)?;
+    Ok(file.display().to_string())
+}
+
+pub fn load_token(paths: &Paths, server: &str) -> Option<String> {
+    if let Some(t) = entry(server).and_then(|e| e.get_password().ok()).filter(|t| !t.is_empty()) {
+        return Some(t);
+    }
+    fs::read_to_string(token_file(paths)).ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
+}
+
+pub fn forget_token(paths: &Paths, server: &str) {
+    if let Some(e) = entry(server) {
+        let _ = e.delete_credential();
+    }
+    let _ = fs::remove_file(token_file(paths));
+}
+
+fn write_private(path: &Path, content: &str) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
+        f.write_all(content.as_bytes())?;
+    }
+    #[cfg(not(unix))]
+    fs::write(path, content)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn servers() {
+        assert_eq!(normalize_server(" agora.example.com/ "), "https://agora.example.com");
+        assert_eq!(normalize_server("http://127.0.0.1:8790"), "http://127.0.0.1:8790");
+        assert_eq!(normalize_server(""), "");
+    }
+
+    #[test]
+    fn recent_workspaces_newest_first_once() {
+        let mut c = Config::default();
+        c.open_workspace("/a");
+        c.open_workspace("/b");
+        c.open_workspace("/a");
+        assert_eq!(c.recent_workspaces, ["/a", "/b"]);
+        assert_eq!(c.workspace, "/a");
+    }
+}

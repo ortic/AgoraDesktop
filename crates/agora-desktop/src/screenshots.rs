@@ -1,0 +1,269 @@
+//! Renders the app offscreen into PNGs for visual review (`AGORA_SCREENSHOTS=<dir>`), with
+//! made-up data instead of a server.
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+
+use agora_core::api::{ChatSummary, LoginStart, Me, Message, Model, User};
+use agora_core::protocol::{BrowserPolicy, Call, CodePolicy, Connector, Policy, WorkspaceInfo};
+use agora_core::tools::{ConnectorState, describe};
+use egui_kittest::Harness;
+use serde_json::json;
+
+use crate::app::{Activity, App, Connection, Container, OpenChat, Screen, State};
+
+fn out_dir() -> Option<PathBuf> {
+    std::env::var_os("AGORA_SCREENSHOTS").map(PathBuf::from)
+}
+
+/// One renderer at a time: several wgpu devices at once crash some drivers (as DbCraft found).
+static RENDER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn render_lock() -> std::sync::MutexGuard<'static, ()> {
+    RENDER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn harness(state: State, dark: bool) -> Harness<'static, App> {
+    let h = Harness::builder().with_size(egui::vec2(1320.0, 860.0)).with_pixels_per_point(1.5).wgpu().build_eframe(|cc| App::with_state(cc, state));
+    h.ctx.set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
+    h
+}
+
+fn save(h: &mut Harness<'_, App>, name: &str) {
+    h.run_steps(4);
+    let Some(dir) = out_dir() else { return };
+    std::fs::create_dir_all(&dir).unwrap();
+    let image = h.render().expect("render");
+    let path = dir.join(format!("{name}.png"));
+    image.save(&path).unwrap();
+    eprintln!("wrote {}", path.display());
+}
+
+fn policy() -> Policy {
+    Policy {
+        desktop: true,
+        code: Some(CodePolicy { images: vec!["mcr.microsoft.com/devcontainers/*".into()], ..Default::default() }),
+        browser: Some(BrowserPolicy { allowed_domains: vec![], blocked_domains: vec!["facebook.com".into()], approval: "ask".into() }),
+        connectors: vec![
+            Connector {
+                id: "1".into(),
+                name: "Jira (local)".into(),
+                kind: "mcp_stdio".into(),
+                description: Some("Tickets of the platform team".into()),
+                approval: "ask".into(),
+                ..Default::default()
+            },
+            Connector { id: "2".into(), name: "Outlook".into(), kind: "mcp_stdio".into(), approval: "ask".into(), ..Default::default() },
+        ],
+        ..Default::default()
+    }
+}
+
+fn signed_in() -> State {
+    let mut s = State {
+        screen: Screen::Main,
+        server: "https://agora.example.com".into(),
+        me: Some(Me {
+            user: Some(User { id: "u".into(), name: "Ada Lovelace".into(), email: Some("ada@example.com".into()), role: "member".into() }),
+            organization: "Example Corp".into(),
+            notice: Some("Conversations are logged. No customer data.".into()),
+            web_search: true,
+            ..Default::default()
+        }),
+        models: vec![Model {
+            id: "m1".into(),
+            name: "Claude Opus 5.5".into(),
+            model: "claude-opus-5-5".into(),
+            provider: "Anthropic".into(),
+            tools: true,
+            web_search: true,
+        }],
+        model: "m1".into(),
+        chats: ["Fix the flaky login test", "Release notes for 2.4", "Compare the two vendor offers", "Why is the build slow?"]
+            .iter()
+            .enumerate()
+            .map(|(i, t)| ChatSummary { id: format!("c{i}"), title: t.to_string(), pinned: i == 1, ..Default::default() })
+            .collect(),
+        connection: Connection::Online,
+        policy: policy(),
+        workspace_path: "/home/ada/work/shop-api".into(),
+        workspace: Some(WorkspaceInfo { name: "shop-api".into(), image: "mcr.microsoft.com/devcontainers/rust:1".into(), summary: None }),
+        recent_workspaces: vec!["/home/ada/work/shop-api".into(), "/home/ada/work/website".into()],
+        container: Container::Running,
+        connectors: vec![
+            ConnectorState { id: "1".into(), name: "Jira (local)".into(), status: "ready", tools: 7, error: None },
+            ConnectorState {
+                id: "2".into(),
+                name: "Outlook".into(),
+                status: "failed",
+                tools: 0,
+                error: Some("`outlook-mcp` isn't installed on this computer (or not on the PATH)".into()),
+            },
+        ],
+        use_code: true,
+        use_browser: true,
+        side_open: true,
+        ..Default::default()
+    };
+    s.use_connectors.insert("1".into());
+    s
+}
+
+fn conversation() -> OpenChat {
+    let user = Message {
+        id: "u1".into(),
+        role: "user".into(),
+        content: "The login test fails every few runs on CI. Can you find out why and fix it?".into(),
+        status: "complete".into(),
+        ..Default::default()
+    };
+    let answer = Message {
+        id: "a1".into(),
+        role: "assistant".into(),
+        status: "complete".into(),
+        model_name: Some("claude-opus-5-5".into()),
+        input_tokens: 18_420,
+        output_tokens: 1_260,
+        cost_usd: 0.1236,
+        duration_ms: Some(41_300),
+        parts: vec![
+            json!({ "type": "reasoning", "text": "The test probably depends on timing…" }),
+            json!({ "type": "tool", "id": "t1", "feature": "code", "tool": "search_files", "input": { "pattern": "fn login_", "glob": "*.rs" }, "status": "done", "output": "tests/login.rs:14:async fn login_expires_session() {" }),
+            json!({ "type": "tool", "id": "t2", "feature": "code", "tool": "read_file", "input": { "path": "tests/login.rs" }, "status": "done", "output": "…" }),
+            json!({ "type": "tool", "id": "t3", "feature": "code", "tool": "edit_file", "input": { "path": "tests/login.rs", "old": "sleep(Duration::from_millis(50)).await;", "new": "clock.advance(Duration::from_secs(61));" }, "status": "done", "output": "Edited tests/login.rs (around line 22)." }),
+            json!({ "type": "tool", "id": "t4", "feature": "code", "tool": "run_command", "input": { "command": "cargo test --test login -- --test-threads 8" }, "status": "done", "output": "running 6 tests\n......\ntest result: ok. 6 passed; 0 failed\n[exit code 0]" }),
+            json!({ "type": "tool", "id": "t5", "feature": "code", "tool": "run_command", "input": { "command": "git push origin fix/login-test" }, "status": "denied", "output": "", "error": "The user declined this action." }),
+        ],
+        content: "The test raced the session clock: it **slept 50 ms** and hoped the session had expired by then, which holds on a fast machine and fails on a busy CI runner.\n\n## What I changed\n\n- `tests/login.rs` now advances the injected clock instead of sleeping:\n\n```rust\nclock.advance(Duration::from_secs(61));\nassert!(session.is_expired());\n```\n\n- No production code changed.\n\n| Run | Before | After |\n|---|---|---|\n| 50× locally | 4 failures | 0 failures |\n\nI did not push the branch, since you declined that. See the [testing guide](https://example.com/testing) for the clock helper.".into(),
+        ..Default::default()
+    };
+    OpenChat { id: Some("c0".into()), title: "Fix the flaky login test".into(), messages: vec![user, answer], ..Default::default() }
+}
+
+#[test]
+fn sign_in() {
+    let _lock = render_lock();
+    let mut s = State { screen: Screen::SignIn, ..Default::default() };
+    s.signin.server = "agora.example.com".into();
+    let mut h = harness(s, true);
+    save(&mut h, "sign-in");
+    let mut s = State { screen: Screen::SignIn, ..Default::default() };
+    s.signin.server = "https://agora.example.com".into();
+    s.signin.busy = true;
+    s.signin.pending =
+        Some(LoginStart { user_code: "K7QM-2HXD".into(), verify_url: "https://agora.example.com/desktop/link?code=K7QM-2HXD".into(), ..Default::default() });
+    let mut h = harness(s, false);
+    save(&mut h, "sign-in-code");
+}
+
+#[test]
+fn chat_with_tools() {
+    let _lock = render_lock();
+    for dark in [true, false] {
+        let mut s = signed_in();
+        s.chat = conversation();
+        s.activity = VecDeque::from(vec![
+            Activity { id: "t5".into(), feature: "code".into(), summary: "git push origin fix/login-test".into(), status: "denied".into() },
+            Activity { id: "t4".into(), feature: "code".into(), summary: "cargo test --test login -- --test-threads 8".into(), status: "ok".into() },
+            Activity { id: "t3".into(), feature: "code".into(), summary: "Edit tests/login.rs".into(), status: "ok".into() },
+        ]);
+        let mut h = harness(s, dark);
+        save(&mut h, if dark { "chat-dark" } else { "chat-light" });
+    }
+}
+
+#[test]
+fn new_chat_and_restricted_account() {
+    let _lock = render_lock();
+    let mut h = harness(signed_in(), true);
+    save(&mut h, "new-chat");
+    // an account that was granted the app, but neither code nor the browser
+    let mut s = signed_in();
+    s.policy = Policy { desktop: true, ..Default::default() };
+    s.workspace = None;
+    s.connectors.clear();
+    let mut h = harness(s, false);
+    save(&mut h, "restricted");
+}
+
+#[test]
+fn approvals() {
+    let _lock = render_lock();
+    let call = |tool: &str, input: serde_json::Value| Call {
+        id: "1".into(),
+        chat_id: "c0".into(),
+        message_id: "a1".into(),
+        feature: "code".into(),
+        connector_id: None,
+        tool: tool.into(),
+        input,
+        approval: "ask".into(),
+    };
+    for (name, call) in [
+        ("approve-command", call("run_command", json!({ "command": "cargo test --test login -- --test-threads 8" }))),
+        (
+            "approve-edit",
+            call(
+                "edit_file",
+                json!({ "path": "tests/login.rs", "old": "    sleep(Duration::from_millis(50)).await;", "new": "    clock.advance(Duration::from_secs(61));\n    assert!(session.is_expired());" }),
+            ),
+        ),
+    ] {
+        let mut s = signed_in();
+        s.chat = conversation();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        s.approvals.push_back((describe(&call, None), tx));
+        let mut h = harness(s, true);
+        save(&mut h, name);
+    }
+}
+
+fn wait_until(h: &mut Harness<'_, App>, what: &str, done: impl Fn(&App) -> bool) {
+    let start = std::time::Instant::now();
+    while !done(h.state()) {
+        assert!(start.elapsed() < std::time::Duration::from_secs(90), "timed out waiting for {what}");
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    h.run_steps(3);
+}
+
+/// The real app against a running Agora: `AGORA_DESKTOP_HOME` holds a signed-in profile,
+/// `AGORA_E2E_WORKSPACE` a project folder, and the server's model follows the `SCRIPT:` in the
+/// prompt (see the README's section on testing). Code changes must be set to ask.
+#[test]
+#[ignore = "needs a running Agora server with a scripted model"]
+fn live() {
+    use egui_kittest::kittest::Queryable;
+    let _lock = render_lock();
+    let paths = agora_core::config::Paths::detect().unwrap();
+    let workspace = std::env::var("AGORA_E2E_WORKSPACE").expect("AGORA_E2E_WORKSPACE");
+    let mut h = Harness::builder().with_size(egui::vec2(1320.0, 860.0)).with_pixels_per_point(1.5).wgpu().build_eframe(|cc| App::new(cc, Some(paths)));
+    h.ctx.set_theme(egui::Theme::Dark);
+    wait_until(&mut h, "the session", |a| a.s.me.is_some() && a.s.connection == Connection::Online && a.s.policy.desktop && !a.s.model.is_empty());
+    assert!(h.state().s.policy.code.is_some(), "code isn't granted to the test account");
+    h.state_mut().open_workspace(&workspace);
+    wait_until(&mut h, "the project", |a| a.s.workspace.is_some() || a.s.workspace_error.is_some());
+    assert_eq!(h.state().s.workspace_error, None);
+
+    h.state_mut().s.input = r#"SCRIPT: [{"tool":"read_file","args":{"path":"README.md"}},{"tool":"run_command","args":{"command":"echo from the window > gui.txt && cat gui.txt"}},{"tool":"run_command","args":{"command":"rm gui.txt"}}]"#.into();
+    h.state_mut().send();
+    wait_until(&mut h, "the first approval", |a| !a.s.approvals.is_empty());
+    assert_eq!(h.state().s.approvals[0].0.detail, "echo from the window > gui.txt && cat gui.txt");
+    save(&mut h, "live-approval");
+    h.get_by_label("Allow").click();
+    wait_until(&mut h, "the second approval", |a| a.s.approvals.front().is_some_and(|r| r.0.detail == "rm gui.txt"));
+    assert!(std::path::Path::new(&workspace).join("gui.txt").exists(), "the approved command didn't run");
+    h.get_by_label("Decline").click();
+    wait_until(&mut h, "the answer", |a| a.s.chat.streaming.is_none() && a.s.chat.messages.len() == 2);
+    let answer = h.state().s.chat.messages[1].clone();
+    assert_eq!(answer.status, "complete");
+    assert!(answer.content.contains("from the window"), "{}", answer.content);
+    assert!(answer.content.contains("The user declined this action."), "{}", answer.content);
+    let statuses: Vec<&str> = answer.parts.iter().filter(|p| p["type"] == "tool").map(|p| p["status"].as_str().unwrap_or_default()).collect();
+    assert_eq!(statuses, ["done", "done", "denied"]);
+    assert!(std::path::Path::new(&workspace).join("gui.txt").exists(), "the declined command ran");
+    wait_until(&mut h, "the chat list", |a| !a.s.chats.is_empty());
+    save(&mut h, "live-done");
+    std::fs::remove_file(std::path::Path::new(&workspace).join("gui.txt")).unwrap();
+}

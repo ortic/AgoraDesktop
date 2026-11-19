@@ -1,0 +1,144 @@
+# Agora Desktop
+
+[Agora](https://github.com/ortic/Agora) on your computer. Agora is the backend: the models, the
+conversations, budgets, the audit trail and the rules live there. This app is a client that adds
+what only a program on the computer can do for a model:
+
+- **Code in dev containers.** Open a project folder; the model reads and changes its files and
+  runs commands (build, test, git) inside a container that only has that folder.
+- **A browser.** The model opens pages, clicks and types in a browser window of its own, with a
+  separate profile: not your everyday browser, its cookies or its passwords.
+- **Local connectors.** [Model Context Protocol](https://modelcontextprotocol.io) servers on
+  your computer (a program the app starts, or a local URL) give the model your local apps and
+  resources.
+
+**Administrators decide all of it.** Nothing is available until it is granted in Agora
+(*Administration → Desktop*): who may sign in with the app at all, who gets code, who gets the
+browser, and each connector, for everyone or for groups. Allowed container images, allowed and
+blocked sites, and whether the person confirms each change are set there too. Every tool call is
+recorded in Agora (who, which computer, what, how it ended) and in its audit log.
+
+![A conversation in which the model fixed a test in the project's dev container](docs/screenshots/chat.png)
+
+When the organization wants changes confirmed, the app asks before a command runs or a file
+changes:
+
+![The app asks before an edit](docs/screenshots/approval.png)
+
+## How it works
+
+```
+Agora Desktop ── REST + SSE ──► Agora server ──► model
+      ▲                              │
+      └──── WebSocket: tool calls ◄──┘
+```
+
+The model's tool loop runs on the server. When a model calls a tool that needs the computer, the
+server sends the call down the app's WebSocket; the app checks it against the policy it was
+given, asks the person if the policy says so, runs it, and sends the result back. The server only
+offers a model the tools its user was granted, and only for messages sent from the app itself.
+
+Signing in happens in the browser: the app shows a code, you confirm it in Agora's web app (so
+single sign-on works), and the app receives a token for this device. Devices are listed under
+*Settings* in the web app and can be signed out there, or by an administrator.
+
+## What is enforced where
+
+- **The server** decides what a model is offered: only tools of features the person was granted,
+  only for messages this app sent, and it refuses blocked sites before a call leaves. It records
+  every call.
+- **The app** checks each call against the same policy again, asks you when the policy wants a
+  confirmation, starts only allowed images and listed connectors, and leaves pages outside the
+  allowed sites. It runs with your rights on your computer: the policy limits what a *model* can
+  do through it, not what you can do yourself.
+- The dev container is the boundary for code: commands run as a container process with the
+  project folder mounted, and with no network if the organization says so. It is not a virtual
+  machine; don't open a folder you wouldn't run `docker run -v` on.
+- Text on web pages and in files can try to instruct a model. Confirmations exist for that
+  reason; an organization that turns them off should restrict sites and network accordingly.
+
+## Install
+
+Packages aren't built yet. From source (Rust 1.95+):
+
+```bash
+cargo run --profile fast -p agora-desktop      # the app
+cargo run -p agora-core --bin agora-agent      # the same without a window
+```
+
+On Linux the build needs the usual GUI headers (`libgtk-3-dev libxkbcommon-dev libwayland-dev`).
+
+For the features: Docker (Docker Desktop, Docker Engine, or Podman with its `docker` command) for
+dev containers; Chrome, Edge or Chromium for the browser.
+
+## Dev containers
+
+The app reads `.devcontainer/devcontainer.json` (or `.devcontainer.json`): `image`,
+`containerEnv`, `remoteUser` and `postCreateCommand`. Without one, the organization's default
+image is used. Projects that *build* their image (`build`, `dockerComposeFile`) need a named
+`image` for now. The folder is mounted at `/workspace`; the container is named
+`agora-<folder>-<hash>`, is kept between sessions (so installed packages stay) and can be reset
+from the app.
+
+On Linux, commands run as the container's user with your user id when the image has one, so new
+files are yours. In images with only root, what root creates in the project is handed to you
+after each command.
+
+## Without a window
+
+`agora-agent` signs a computer in and runs the same tools, for build machines or for testing:
+
+```bash
+agora-agent login https://agora.example.com
+agora-agent status
+agora-agent ask --workspace ~/work/shop-api --yes "Run the tests and fix what fails"
+agora-agent serve
+```
+
+Without `--yes`, calls the policy wants confirmed are declined.
+
+## Settings and files
+
+| What | Where |
+|---|---|
+| Settings | `~/.config/agora-desktop/config.toml` (Linux), the platform's equivalent elsewhere |
+| Sign-in token | the OS keychain; where there is none (e.g. WSL), `credentials` next to the settings, readable only by you |
+| The automated browser's profile | `<data dir>/browser` |
+| Logs | `<data dir>/logs/agora-desktop.log` |
+
+`AGORA_DESKTOP_HOME` puts all of it in one folder (a second profile, tests). `AGORA_BROWSER`
+names the browser's program, `AGORA_CDP` an already running DevTools endpoint, `AGORA_DOCKER` the
+docker command.
+
+## What it is built on
+
+The window is [egui](https://github.com/emilk/egui), on the foundation of
+[DbCraft](https://github.com/ortic/dbcraft): its theme, its icon set, its window start-up
+(wgpu with an OpenGL fallback, X11 under WSLg) and its way of testing by rendering the real app
+offscreen. Those parts are copied here, because DbCraft's widget crate also carries its database
+drivers; a shared crate for both apps would be the next step.
+
+Layout: `crates/agora-core` (no window: `api.rs` the server's API, `bridge.rs` the WebSocket,
+`tools/` code, browser and MCP, `bin/agent.rs`), `crates/agora-desktop` (the app).
+
+## Testing
+
+```bash
+cargo test                                             # unit tests and offscreen screenshots
+AGORA_SCREENSHOTS=/tmp/shots cargo test -p agora-desktop   # … and keep the pictures
+```
+
+`cargo test -p agora-desktop -- --ignored live` drives the real app against a running Agora
+whose model follows a script in the prompt; the test's comment says what it needs.
+
+## Not there yet
+
+- Installers and packages (cargo-packager, as DbCraft does), an app icon
+- Editing and branching of earlier messages, attachments, the knowledge toggle (use the web app)
+- Screenshots of pages for the model; the browser works on text
+- Syntax highlighting in code blocks
+- Windows and macOS were compiled by CI at best: the app was developed and run on Linux
+
+## License
+
+MIT or Apache-2.0, at your option.

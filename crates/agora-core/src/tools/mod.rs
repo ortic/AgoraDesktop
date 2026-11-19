@@ -5,6 +5,7 @@
 pub mod browser;
 pub mod checkpoints;
 pub mod code;
+pub mod collect;
 pub mod mcp;
 
 use std::collections::{HashMap, HashSet};

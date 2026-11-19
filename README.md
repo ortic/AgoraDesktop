@@ -36,6 +36,9 @@ For longer work on code:
   `commands/` in the app's settings folder. `$ARGUMENTS` in the file stands for what you type
   after the name; a first block between `---` lines may hold `description: …`. Administrators
   can turn commands from files off.
+- **Everything about a task in one call.** `collect_files` gives the model the project's
+  layout, its files ranked by how much they have to do with the task, and the content of the
+  most relevant ones, instead of a round of listing, searching and reading.
 - **Sub-agents and long sessions** happen on the server: a model can hand parts of the work to
   sub-agents, reads run at the same time, and a conversation that outgrows the model's context
   is summarized and continues.

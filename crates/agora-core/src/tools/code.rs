@@ -548,6 +548,7 @@ impl Workspace {
             return self.read_media(&rel(text("path")), kind);
         }
         let result = match tool {
+            "collect_files" => self.collect_files(input),
             "command_output" => match pattern(text("until")) {
                 Ok(re) => self.command_output(text("id"), input["waitSecs"].as_u64().unwrap_or(0).min(120), re.as_ref(), ctx),
                 Err(e) => Err(e),
@@ -693,6 +694,61 @@ impl Workspace {
         self.write_bytes(&path, updated.as_bytes())?;
         let line = text[..text.find(old).unwrap_or(0)].lines().count().max(1);
         Ok(if count > 1 { format!("Replaced {count} occurrences in {path}.") } else { format!("Edited {path} (around line {line}).") })
+    }
+
+    /// What a task is about, in one call: see [`super::collect`].
+    fn collect_files(&self, input: &Value) -> Result<String, String> {
+        use super::collect::{self, Request};
+        let req = Request::from_input(input);
+        if req.terms.is_empty() && req.paths.is_empty() {
+            return Err("Give `terms` (identifiers, words, file names the task is about) or `paths`.".into());
+        }
+        // the files (git's view of the project where there is one), then per term the files that contain it
+        let prune = SKIPPED.iter().map(|n| format!("-name {n}")).collect::<Vec<_>>().join(" -o ");
+        let script = format!(
+            "l=/tmp/.agora-files-$$; (git ls-files -co --exclude-standard 2>/dev/null || false) > $l; \
+             [ -s $l ] || find . \\( {prune} \\) -prune -o -type f -size -2048k -print 2>/dev/null | sed 's|^\\./||' > $l; \
+             echo '@@FILES'; head -n 30000 $l; \
+             for t in \"$@\"; do echo '@@TERM'; head -n 30000 $l | tr '\\n' '\\0' | xargs -0 grep -HIcFi -e \"$t\" -- 2>/dev/null | grep -v ':0$' | head -n 3000; done; rm -f $l"
+        );
+        let terms: Vec<&str> = req.terms.iter().map(|(t, _)| t.as_str()).collect();
+        let (out, err, code) = self.sh(&script, &terms, None)?;
+        if code != 0 && out.is_empty() {
+            return Err(clean_error(&err, "the project couldn't be searched"));
+        }
+        let text = String::from_utf8_lossy(&out);
+        let mut sections = text.split("@@TERM\n");
+        let files: Vec<String> = sections
+            .next()
+            .unwrap_or_default()
+            .trim_start_matches("@@FILES\n")
+            .lines()
+            .filter(|l| !l.is_empty() && !SKIPPED.iter().any(|s| l.split('/').any(|part| part == *s)))
+            .map(String::from)
+            .collect();
+        let counts: Vec<std::collections::HashMap<String, u32>> = sections
+            .map(|s| {
+                s.lines()
+                    .filter_map(|l| l.rsplit_once(':'))
+                    .filter_map(|(f, n)| Some((f.trim_start_matches("./").to_string(), n.trim().parse().ok()?)))
+                    .collect()
+            })
+            .collect();
+        let ranked = collect::rank(&req, &files, &counts);
+        // the best ones are read in one go
+        let wanted: Vec<&str> = ranked.iter().take(collect::MAX_READ).map(|r| r.path.as_str()).collect();
+        let mut contents = std::collections::HashMap::new();
+        if !wanted.is_empty() {
+            let (out, _, _) = self.sh("for f in \"$@\"; do printf '\\036%s\\n' \"$f\"; head -c 150000 -- \"$f\" 2>/dev/null; done", &wanted, None)?;
+            for piece in out.split(|b| *b == 0x1e).filter(|p| !p.is_empty()) {
+                let end = piece.iter().position(|b| *b == b'\n').unwrap_or(piece.len());
+                let body = piece.get(end + 1..).unwrap_or_default();
+                if !body.contains(&0) {
+                    contents.insert(String::from_utf8_lossy(&piece[..end]).to_string(), String::from_utf8_lossy(body).to_string());
+                }
+            }
+        }
+        Ok(collect::render(&req, &files, &ranked, &contents))
     }
 
     /// An image or a PDF, for the model to look at.

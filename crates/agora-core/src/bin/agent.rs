@@ -260,12 +260,26 @@ fn run(args: &[String]) -> Result<(), String> {
                 command: None,
             };
             let failed = AtomicBool::new(false);
+            // what running tools printed so far, by call (their output is shown as it comes)
+            let printed: std::sync::Mutex<std::collections::HashMap<String, String>> = Default::default();
             client
                 .send(&chat.id, &msg, |ev| {
                     match ev["type"].as_str().unwrap_or_default() {
                         "text" => {
                             print!("{}", ev["d"].as_str().unwrap_or_default());
                             let _ = std::io::stdout().flush();
+                        }
+                        "part" if ev["part"]["type"] == "tool" && ev["part"]["status"] == "running" => {
+                            let (id, output) = (ev["part"]["id"].as_str().unwrap_or_default(), ev["part"]["output"].as_str().unwrap_or_default());
+                            let mut printed = printed.lock().unwrap();
+                            let before = printed.entry(id.to_string()).or_default();
+                            // the server sends the end of the output so far: print what is new
+                            let new = output.strip_prefix(before.as_str()).unwrap_or_else(|| {
+                                let known = before.chars().rev().take(200).collect::<String>().chars().rev().collect::<String>();
+                                output.rsplit_once(known.as_str()).filter(|_| !known.is_empty()).map_or(output, |(_, rest)| rest)
+                            });
+                            eprint!("{new}");
+                            *before = output.to_string();
                         }
                         "done" => {
                             let m = &ev["message"];

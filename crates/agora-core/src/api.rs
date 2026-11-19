@@ -63,6 +63,8 @@ pub struct Model {
     pub provider: String,
     pub tools: bool,
     pub web_search: bool,
+    /// reads images and PDFs
+    pub vision: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
@@ -144,6 +146,60 @@ pub struct SendMessage {
     pub knowledge: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub desktop: Option<Wanted>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
+    /// `compact`: summarize the conversation instead of answering
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+}
+
+/// An image or a PDF sent with a message.
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Attachment {
+    pub name: String,
+    pub media_type: String,
+    /// base64
+    pub data: String,
+    #[serde(skip)]
+    pub size: usize,
+}
+
+/// The media type of a file models can be given, by its name.
+pub fn media_type(name: &str) -> Option<&'static str> {
+    let ext = name.rsplit_once('.')?.1.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "pdf" => "application/pdf",
+        _ => return None,
+    })
+}
+
+impl Attachment {
+    pub fn from_bytes(name: &str, bytes: &[u8]) -> Result<Attachment, String> {
+        use base64::Engine;
+        let media_type = media_type(name).ok_or_else(|| format!("{name}: only images (PNG, JPEG, GIF, WebP) and PDFs can be attached"))?;
+        let limit = if media_type == "application/pdf" { 20 * 1024 * 1024 } else { 5 * 1024 * 1024 };
+        if bytes.is_empty() || bytes.len() > limit {
+            return Err(format!("{name}: {} (images up to 5 MB, PDFs up to 20 MB)", if bytes.is_empty() { "the file is empty" } else { "too large" }));
+        }
+        Ok(Attachment {
+            name: name.to_string(),
+            media_type: media_type.to_string(),
+            data: base64::engine::general_purpose::STANDARD.encode(bytes),
+            size: bytes.len(),
+        })
+    }
+
+    pub fn from_file(path: &std::path::Path) -> Result<Attachment, String> {
+        let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
+        media_type(&name).ok_or_else(|| format!("{name}: only images (PNG, JPEG, GIF, WebP) and PDFs can be attached"))?;
+        let bytes = std::fs::read(path).map_err(|e| format!("{name}: {e}"))?;
+        Attachment::from_bytes(&name, &bytes)
+    }
 }
 
 #[derive(Clone)]

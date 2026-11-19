@@ -385,6 +385,38 @@ impl App {
             }
             return;
         }
+        if self.s.help_open {
+            let mut close = false;
+            egui::Modal::new(egui::Id::new("commands-help")).show(&ctx, |ui| {
+                ui.set_width(520.0);
+                ui.label(RichText::new("Commands").strong());
+                ui.weak("Type / and a name in the message box. What follows the name is given to the command.");
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical().id_salt("commands-help-list").max_height(340.0).show(ui, |ui| {
+                    egui::Grid::new("commands-grid").num_columns(3).spacing([14.0, 5.0]).show(ui, |ui| {
+                        for c in &self.s.commands {
+                            ui.label(RichText::new(format!("/{}", c.name)).monospace());
+                            ui.label(&c.description);
+                            ui.label(RichText::new(c.source.label()).small().weak());
+                            ui.end_row();
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                ui.weak(if self.s.policy.general.file_commands {
+                    "Your own: Markdown files in .agora/commands of a project, or in the commands folder of the app's settings. $ARGUMENTS in the text stands for what you type after the name."
+                } else {
+                    "Your organization provides the commands; commands from files are turned off."
+                });
+                ui.add_space(8.0);
+                if ui.button("Close").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    close = true;
+                }
+            });
+            if close {
+                self.s.help_open = false;
+            }
+        }
         if let Some((message, paths)) = self.s.confirm_undo.clone() {
             let mut close = false;
             egui::Modal::new(egui::Id::new("undo-changes")).show(&ctx, |ui| {

@@ -25,17 +25,29 @@ pub struct ToolOutput {
     pub is_error: bool,
     /// `ok`, `error` or `denied`
     pub status: &'static str,
+    /// images and PDFs for the model to look at (a file it read)
+    pub media: Vec<Media>,
+}
+
+/// A file passed to the model as it is.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Media {
+    pub name: String,
+    pub media_type: String,
+    /// base64
+    pub data: String,
 }
 
 impl ToolOutput {
     pub fn ok(content: impl Into<String>) -> ToolOutput {
-        ToolOutput { content: content.into(), is_error: false, status: "ok" }
+        ToolOutput { content: content.into(), is_error: false, status: "ok", media: vec![] }
     }
     pub fn error(content: impl Into<String>) -> ToolOutput {
-        ToolOutput { content: content.into(), is_error: true, status: "error" }
+        ToolOutput { content: content.into(), is_error: true, status: "error", media: vec![] }
     }
     pub fn denied(content: impl Into<String>) -> ToolOutput {
-        ToolOutput { content: content.into(), is_error: true, status: "denied" }
+        ToolOutput { content: content.into(), is_error: true, status: "denied", media: vec![] }
     }
 }
 

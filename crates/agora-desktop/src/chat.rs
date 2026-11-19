@@ -134,13 +134,67 @@ impl App {
             }
             let busy = self.s.chat.streaming.is_some();
             let id = ui.make_persistent_id("message");
+            // the files that go with the message
+            if !self.s.attachments.is_empty() {
+                let mut remove = None;
+                ui.horizontal_wrapped(|ui| {
+                    for (n, a) in self.s.attachments.iter().enumerate() {
+                        theme::card(ui.visuals()).inner_margin(egui::Margin::symmetric(8, 3)).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(format!("{} · {}", a.name, size(a.size))).small());
+                                if ui.small_button("×").on_hover_text("Don't send this file").clicked() {
+                                    remove = Some(n);
+                                }
+                            });
+                        });
+                    }
+                });
+                if let Some(n) = remove {
+                    self.s.attachments.remove(n);
+                }
+            }
+            // slash commands that match what is typed
+            let matches: Vec<agora_core::commands::Command> = agora_core::commands::matching(&self.s.commands, &self.s.input).into_iter().cloned().collect();
+            if !matches.is_empty() {
+                let mut chosen = None;
+                theme::card(ui.visuals()).inner_margin(egui::Margin::symmetric(8, 5)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    egui::ScrollArea::vertical().id_salt("commands").max_height(190.0).show(ui, |ui| {
+                        for c in &matches {
+                            ui.horizontal(|ui| {
+                                if ui.link(RichText::new(format!("/{}", c.name)).monospace()).clicked() {
+                                    chosen = Some(c.name.clone());
+                                }
+                                ui.label(RichText::new(&c.description).weak());
+                                if !c.source.label().is_empty() {
+                                    ui.label(RichText::new(c.source.label()).small().weak());
+                                }
+                            });
+                        }
+                    });
+                    ui.label(RichText::new("Tab completes the first one.").small().weak());
+                });
+                if ui.memory(|m| m.has_focus(id)) && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab)) {
+                    chosen = Some(matches[0].name.clone());
+                }
+                if let Some(name) = chosen {
+                    self.s.input = format!("/{name} ");
+                    self.s.focus_input = true;
+                    // the cursor goes to the end
+                    if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), id) {
+                        let end = egui::text::CCursor::new(self.s.input.chars().count());
+                        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
+                        state.store(ui.ctx(), id);
+                    }
+                }
+            }
             // Enter sends, Shift+Enter starts a new line.
             let enter = ui.memory(|m| m.has_focus(id))
                 && ui.input_mut(|i| !i.modifiers.shift && (i.consume_key(Modifiers::NONE, Key::Enter) || i.consume_key(Modifiers::COMMAND, Key::Enter)));
             let response = ui.add(
                 egui::TextEdit::multiline(&mut self.s.input)
                     .id(id)
-                    .hint_text("Message… (Enter sends, Shift+Enter for a new line)")
+                    .hint_text("Message… (Enter sends, Shift+Enter for a new line, / for commands)")
                     .desired_rows(2)
                     .desired_width(f32::INFINITY)
                     .margin(egui::Margin::symmetric(10, 8))
@@ -148,6 +202,9 @@ impl App {
             );
             if std::mem::take(&mut self.s.focus_input) {
                 response.request_focus();
+            }
+            if response.changed() && self.s.input == "/" {
+                self.load_commands();
             }
             ui.add_space(2.0);
             ui.horizontal(|ui| {
@@ -158,7 +215,7 @@ impl App {
                             self.stop();
                         }
                     } else {
-                        let ready = !self.s.input.trim().is_empty() && !self.s.chat.loading;
+                        let ready = (!self.s.input.trim().is_empty() || !self.s.attachments.is_empty()) && !self.s.chat.loading;
                         let send = ui.add_enabled(ready, egui::Button::image_and_text(Icon::Send.mono(ui.visuals().text_color()), "Send"));
                         if (send.clicked() || enter) && ready {
                             self.send();
@@ -172,6 +229,16 @@ impl App {
     /// What the next answer may use on this computer.
     fn toggles_ui(&mut self, ui: &mut Ui) {
         let offline = self.s.connection != Connection::Online;
+        let sees = self.current_model().is_some_and(|m| m.vision);
+        let why = if sees { "Send images or PDFs with the message (or drop them on the window)" } else { "This model can't read images or PDFs" };
+        if ui
+            .add_enabled(sees, egui::Button::image_and_text(Icon::Plus.mono(ui.visuals().text_color()), "Attach"))
+            .on_hover_text(why)
+            .on_disabled_hover_text(why)
+            .clicked()
+        {
+            self.pick_files();
+        }
         let model_tools = self.current_model().is_none_or(|m| m.tools);
         if let Some(m) = self.current_model().filter(|m| m.web_search) {
             let _ = m;
@@ -273,7 +340,13 @@ fn user_message(ui: &mut Ui, m: &Message) {
         theme::card(ui.visuals()).show(ui, |ui| {
             ui.set_max_width(width * 0.8);
             ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
-                ui.label(&m.content);
+                for p in m.parts.iter().filter(|p| p["type"] == "attachment") {
+                    let n = p["size"].as_u64().unwrap_or(0) as usize;
+                    ui.label(RichText::new(format!("📎 {} · {}", p["name"].as_str().unwrap_or("file"), size(n))).small().weak());
+                }
+                if !m.content.is_empty() {
+                    ui.label(&m.content);
+                }
             });
         });
     });
@@ -335,6 +408,11 @@ fn assistant_message(ui: &mut Ui, md: &mut markdown::Cache, m: &Message, live: b
         }
     });
     undo
+}
+
+/// A file size as people read it.
+fn size(bytes: usize) -> String {
+    if bytes >= 1_000_000 { format!("{:.1} MB", bytes as f64 / 1e6) } else { format!("{} kB", bytes.div_ceil(1000)) }
 }
 
 fn thousands(n: i64) -> String {
@@ -497,6 +575,9 @@ fn tool_part(ui: &mut Ui, id: egui::Id, part: &Value, live: bool) {
         state.store(ui.ctx());
         let output = text("output");
         let error = text("error");
+        for f in part["media"].as_array().into_iter().flatten() {
+            ui.label(RichText::new(format!("Shown to the model: {}", f["name"].as_str().unwrap_or("file"))).small().weak());
+        }
         if open {
             match tool {
                 "run_command" => markdown::code_block(ui, id.with("in"), "command", part["input"]["command"].as_str().unwrap_or_default()),

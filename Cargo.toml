@@ -29,6 +29,7 @@ eframe = { version = "0.36", default-features = false, features = ["wgpu", "glow
 egui = "0.36"
 egui_extras = { version = "0.36", features = ["svg", "image"] }
 rfd = "0.17"
+base64 = "0.22"
 
 # Keep dev builds small and fast: full debug info only for our own crates.
 [profile.dev]

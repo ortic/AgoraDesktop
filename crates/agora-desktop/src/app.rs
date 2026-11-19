@@ -8,8 +8,9 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agora_core::api::{ChatDetail, ChatSummary, Client, LoginStart, LoginState, Me, Message, Model, SendMessage, User};
+use agora_core::api::{Attachment, ChatDetail, ChatSummary, Client, LoginStart, LoginState, Me, Message, Model, SendMessage, User};
 use agora_core::bridge::{Bridge, BridgeEvent};
+use agora_core::commands::{self, Command};
 use agora_core::config::{self, Config, Paths};
 use agora_core::protocol::{Call, Policy, Wanted, WorkspaceInfo};
 use agora_core::tools::checkpoints::Changed;
@@ -47,6 +48,8 @@ pub enum Event {
     Notice(String),
     /// The answers of a chat whose file changes can be undone.
     Changed(String, Vec<Changed>),
+    /// Files chosen to go with the next message (or why one can't).
+    Attached(Vec<Result<Attachment, String>>),
     /// File changes were undone (a line per file).
     Undone(Result<Vec<String>, String>),
 }
@@ -147,6 +150,11 @@ pub struct State {
     /// the answer whose file changes are about to be undone, and the files concerned
     pub confirm_undo: Option<(String, Vec<String>)>,
     pub undoing: bool,
+    /// images and PDFs that go with the next message
+    pub attachments: Vec<Attachment>,
+    /// the slash commands usable now
+    pub commands: Vec<Command>,
+    pub help_open: bool,
     pub theme: String,
     pub browser_path: String,
     pub browser_headless: bool,
@@ -463,10 +471,91 @@ impl App {
         Some(Wanted { code, browser, connectors, workspace: if code { self.host.workspace_info().or_else(|| self.s.workspace.clone()) } else { None } })
     }
 
+    /// Finds the slash commands again (the policy, the project or the files may have changed).
+    pub fn load_commands(&mut self) {
+        let project = self.s.workspace.is_some().then(|| PathBuf::from(&self.s.workspace_path));
+        let personal = self.paths.as_ref().map(|p| p.config_dir.join("commands")).unwrap_or_default();
+        self.s.commands = commands::available(&self.s.policy, project.as_deref(), &personal);
+    }
+
+    /// Lets the person choose images and PDFs for the next message.
+    pub fn pick_files(&mut self) {
+        self.spawn(move || {
+            let files = rfd::FileDialog::new()
+                .set_title("Attach images or PDFs")
+                .add_filter("Images and PDFs", &["png", "jpg", "jpeg", "gif", "webp", "pdf"])
+                .pick_files()
+                .unwrap_or_default();
+            Event::Attached(files.iter().map(|p| Attachment::from_file(p)).collect())
+        });
+    }
+
+    /// Files dropped on the window go with the next message.
+    pub fn attach_paths(&mut self, paths: Vec<PathBuf>) {
+        self.spawn(move || Event::Attached(paths.iter().map(|p| Attachment::from_file(p)).collect()));
+    }
+
+    /// What the app does itself for a slash command.
+    fn act(&mut self, name: &str, args: &str) {
+        match name {
+            "help" => self.s.help_open = true,
+            "new" => self.new_chat(),
+            "compact" => {
+                if self.s.chat.messages.is_empty() {
+                    self.s.notice = Some("There is nothing to summarize yet.".into());
+                } else {
+                    self.post("/compact".into(), Some("compact".into()));
+                }
+            }
+            "undo" => match self.s.changed.last().map(|c| c.message.clone()) {
+                Some(message) => self.ask_undo(&message),
+                None => self.s.notice = Some("No file changes of this chat are kept for undoing.".into()),
+            },
+            "model" => {
+                let wanted = args.to_lowercase();
+                let found =
+                    self.s.models.iter().find(|m| !wanted.is_empty() && (m.name.to_lowercase().contains(&wanted) || m.model.to_lowercase().contains(&wanted)));
+                match found.map(|m| (m.id.clone(), m.name.clone())) {
+                    Some((id, name)) => {
+                        self.s.model = id;
+                        self.save_config();
+                        self.s.notice = Some(format!("Messages go to {name} now."));
+                    }
+                    None => {
+                        let names: Vec<&str> = self.s.models.iter().map(|m| m.name.as_str()).collect();
+                        self.s.notice = Some(format!("/model <name> — your models: {}.", names.join(", ")));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub fn send(&mut self) {
         let content = self.s.input.trim_end().to_string();
+        if self.s.chat.streaming.is_some() || self.s.chat.loading {
+            return;
+        }
+        // a slash command: the app acts, or the command's prompt is sent
+        if let Some((name, args)) = commands::parse(content.trim()) {
+            self.load_commands();
+            if let Some(cmd) = self.s.commands.iter().find(|c| c.name == name).cloned() {
+                self.s.input.clear();
+                match cmd.prompt {
+                    Some(prompt) => self.post(commands::expand(&prompt, args), None),
+                    None => self.act(&name, args),
+                }
+                return;
+            }
+        }
+        self.s.input.clear();
+        self.post(content, None);
+    }
+
+    /// Sends `content` in the open chat (`command`: what the server does instead of answering).
+    fn post(&mut self, content: String, command: Option<String>) {
         let Some(client) = self.client.clone() else { return };
-        if content.trim().is_empty() || self.s.chat.streaming.is_some() || self.s.chat.loading {
+        if (content.trim().is_empty() && self.s.attachments.is_empty()) || self.s.chat.streaming.is_some() || self.s.chat.loading {
             return;
         }
         if self.s.model.is_empty() {
@@ -480,9 +569,10 @@ impl App {
             model_id: Some(self.s.model.clone()),
             web_search: web,
             knowledge: false,
-            desktop: self.wanted(),
+            desktop: if command.is_some() { None } else { self.wanted() },
+            attachments: if command.is_some() { vec![] } else { std::mem::take(&mut self.s.attachments) },
+            command,
         };
-        self.s.input.clear();
         self.s.chat.error = None;
         // shown until the server's `start` event replaces it
         self.s.chat.streaming = Some(String::new());
@@ -724,6 +814,7 @@ impl App {
                 self.load_changed();
                 self.s.workspace = Some(info);
                 self.s.workspace_path = path.clone();
+                self.load_commands();
                 self.cfg.open_workspace(&path);
                 self.s.recent_workspaces = self.cfg.recent_workspaces.clone();
                 self.save_config();
@@ -744,6 +835,19 @@ impl App {
             Event::Changed(chat, changed) => {
                 if self.s.chat.id.as_deref() == Some(&chat) {
                     self.s.changed = changed;
+                }
+            }
+            Event::Attached(files) => {
+                let mut refused = Vec::new();
+                for f in files {
+                    match f {
+                        Ok(a) if self.s.attachments.len() < 8 => self.s.attachments.push(a),
+                        Ok(a) => refused.push(format!("{}: at most 8 files per message", a.name)),
+                        Err(e) => refused.push(e),
+                    }
+                }
+                if !refused.is_empty() {
+                    self.s.notice = Some(refused.join("; "));
                 }
             }
             Event::Undone(result) => {
@@ -770,6 +874,7 @@ impl App {
             BridgeEvent::Policy(policy) => {
                 let had_code = self.s.policy.code.is_some();
                 self.s.policy = policy;
+                self.load_commands();
                 if self.s.policy.code.is_none() {
                     self.s.workspace = None;
                     self.s.container = Container::Unknown;
@@ -930,6 +1035,11 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.pump();
+        let dropped: Vec<PathBuf> =
+            ui.ctx().input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
+        if !dropped.is_empty() && self.s.screen == Screen::Main {
+            self.attach_paths(dropped);
+        }
         if self.s.screen == Screen::SignIn {
             egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::base(ui.visuals()))).show(ui, |ui| self.signin_ui(ui));
             return;

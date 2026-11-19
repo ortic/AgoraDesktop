@@ -25,6 +25,8 @@ const MOUNT: &str = "/workspace";
 const SKIPPED: &[&str] = &[".git", "node_modules", "target", "dist", "build", ".venv", "venv", "__pycache__", ".next", ".cache", "vendor"];
 const MAX_FILE_BYTES: usize = 2_000_000;
 const MAX_OUTPUT_CHARS: usize = 30_000;
+/// The largest image or PDF a model is shown.
+const MAX_MEDIA_BYTES: usize = 4_500_000;
 /// The project's instructions for models: the first of these at its root.
 pub const INSTRUCTION_FILES: &[&str] = &["AGENTS.md", "CLAUDE.md"];
 /// Where a project keeps its notes for models between sessions.
@@ -538,7 +540,14 @@ impl Workspace {
 
     pub fn run_tool(&self, tool: &str, input: &Value, policy: &CodePolicy, ctx: &CallCtx) -> ToolOutput {
         let text = |key: &str| input[key].as_str().unwrap_or_default();
+        if tool == "read_file"
+            && let Some(kind) = crate::api::media_type(text("path"))
+        {
+            return self.read_media(&rel(text("path")), kind);
+        }
         let result = match tool {
+            "command_output" => self.command_output(text("id"), input["waitSecs"].as_u64().unwrap_or(0).min(60), ctx.cancel),
+            "stop_command" => self.stop_command(text("id")),
             "list_files" => self.list_files(text("path"), input["depth"].as_u64().unwrap_or(2)),
             "read_file" => self.read_file(text("path"), input["offset"].as_u64().unwrap_or(1), input["limit"].as_u64().unwrap_or(800)),
             "write_file" => self.write_file(text("path"), text("content"), ctx),
@@ -548,6 +557,12 @@ impl Workspace {
                 let command = text("command").trim();
                 if command.is_empty() {
                     return ToolOutput::error("The command is empty.");
+                }
+                if input["background"].as_bool().unwrap_or(false) {
+                    return match self.start_background(command) {
+                        Ok(text) => ToolOutput::ok(text),
+                        Err(e) => ToolOutput::error(e),
+                    };
                 }
                 let limit = policy.command_timeout_secs.max(5);
                 let secs = input["timeoutSecs"].as_u64().unwrap_or(120).clamp(1, limit);
@@ -679,6 +694,99 @@ impl Workspace {
         Ok(if count > 1 { format!("Replaced {count} occurrences in {path}.") } else { format!("Edited {path} (around line {line}).") })
     }
 
+    /// An image or a PDF, for the model to look at.
+    fn read_media(&self, path: &str, kind: &str) -> ToolOutput {
+        use base64::Engine;
+        let script = format!("[ -f \"$1\" ] || {{ echo 'no such file' >&2; exit 3; }}; head -c {} -- \"$1\"", MAX_MEDIA_BYTES + 1);
+        let bytes = match self.sh(&script, &[path], None) {
+            Ok((out, _, 0)) => out,
+            Ok((_, err, _)) => return ToolOutput::error(format!("{path}: {}", clean_error(&err, "can't be read"))),
+            Err(e) => return ToolOutput::error(e),
+        };
+        if bytes.len() > MAX_MEDIA_BYTES {
+            return ToolOutput::error(format!("{path} is too large to show (at most {} MB).", MAX_MEDIA_BYTES / 1_000_000));
+        }
+        if bytes.is_empty() {
+            return ToolOutput::error(format!("{path} is empty."));
+        }
+        let name = path.rsplit('/').next().unwrap_or(path).to_string();
+        let mut out = ToolOutput::ok(format!("{path} ({kind}, {} bytes) follows as a file.", bytes.len()));
+        out.media.push(super::Media { name, media_type: kind.to_string(), data: base64::engine::general_purpose::STANDARD.encode(&bytes) });
+        out
+    }
+
+    /// Starts a command that keeps running (a dev server, a watcher); its output goes to a
+    /// file in the container, read with `command_output`.
+    fn start_background(&self, command: &str) -> Result<String, String> {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() % 100_000).unwrap_or(0);
+        let id = format!("bg{stamp}x{}", NEXT.fetch_add(1, Ordering::SeqCst));
+        // a session of its own, so the whole command can be ended at once
+        let script = "f=/tmp/.agora-bg-$2; rm -f \"$f.exit\"; sh=sh; command -v bash >/dev/null 2>&1 && sh=bash; \
+             if command -v setsid >/dev/null 2>&1; then setsid $sh -c 'eval \"$1\"; echo $? > \"$2.exit\"' sh \"$1\" \"$f\" > \"$f.log\" 2>&1 < /dev/null & \
+             else nohup $sh -c 'eval \"$1\"; echo $? > \"$2.exit\"' sh \"$1\" \"$f\" > \"$f.log\" 2>&1 < /dev/null & fi; echo $! > \"$f.pid\"";
+        let (_, err, code) = self.sh(script, &[command, &id], None)?;
+        if code != 0 {
+            return Err(format!("The command couldn't be started: {}", clean_error(&err, "unknown error")));
+        }
+        Ok(format!("Started in the background as {id}. Read what it prints with command_output (id \"{id}\"), end it with stop_command."))
+    }
+
+    /// What a background command printed since the last call, and how it stands.
+    fn command_output(&self, id: &str, wait_secs: u64, cancel: &AtomicBool) -> Result<String, String> {
+        static READ: std::sync::Mutex<Option<std::collections::HashMap<String, u64>>> = std::sync::Mutex::new(None);
+        let id = background_id(id)?;
+        let key = format!("{}/{id}", self.container);
+        let offset = READ.lock().expect("offsets").get_or_insert_with(Default::default).get(&key).copied().unwrap_or(0);
+        let status = "f=/tmp/.agora-bg-$1; [ -f \"$f.log\" ] || exit 4; wc -c < \"$f.log\"; \
+             if [ -f \"$f.exit\" ]; then echo \"exit $(cat \"$f.exit\")\"; elif kill -0 \"$(cat \"$f.pid\")\" 2>/dev/null; then echo running; else echo ended; fi";
+        let started = Instant::now();
+        let (size, state) = loop {
+            let (out, _, code) = self.sh(status, &[&id], None)?;
+            if code == 4 {
+                return Err(format!("There is no background command {id} (any more)."));
+            }
+            let text = String::from_utf8_lossy(&out).to_string();
+            let mut lines = text.lines();
+            let size: u64 = lines.next().and_then(|l| l.trim().parse().ok()).unwrap_or(0);
+            let state = lines.next().unwrap_or("ended").trim().to_string();
+            if size > offset || state != "running" || started.elapsed() >= Duration::from_secs(wait_secs) || cancel.load(Ordering::SeqCst) {
+                break (size, state);
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        };
+        const CHUNK: u64 = 60_000;
+        let (bytes, _, _) = self.sh(&format!("tail -c +{} \"/tmp/.agora-bg-$1.log\" | head -c {CHUNK}", offset + 1), &[&id], None)?;
+        let read = offset + bytes.len() as u64;
+        READ.lock().expect("offsets").get_or_insert_with(Default::default).insert(key, read);
+        let mut text = middle_out(&String::from_utf8_lossy(&bytes), MAX_OUTPUT_CHARS);
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        if read < size {
+            text.push_str("[More output follows: ask again.]\n");
+        } else if bytes.is_empty() {
+            text.push_str("[No new output.]\n");
+        }
+        text.push_str(&match state.strip_prefix("exit ") {
+            Some(code) => format!("[ended with exit code {}]", code.trim()),
+            None if state == "running" => "[still running]".to_string(),
+            None => "[ended]".to_string(),
+        });
+        Ok(text)
+    }
+
+    fn stop_command(&self, id: &str) -> Result<String, String> {
+        let id = background_id(id)?;
+        let script = "f=/tmp/.agora-bg-$1; [ -f \"$f.pid\" ] || exit 4; p=$(cat \"$f.pid\"); kill -0 \"$p\" 2>/dev/null || exit 5; \
+             kill -TERM -- \"-$p\" 2>/dev/null || kill -TERM \"$p\" 2>/dev/null; sleep 1; kill -KILL -- \"-$p\" 2>/dev/null || kill -KILL \"$p\" 2>/dev/null; true";
+        match self.sh(script, &[&id], None)?.2 {
+            4 => Err(format!("There is no background command {id}.")),
+            5 => Ok(format!("{id} had already ended.")),
+            _ => Ok(format!("Stopped {id}.")),
+        }
+    }
+
     fn search_files(&self, pattern: &str, path: &str, glob: &str) -> Result<String, String> {
         if pattern.is_empty() {
             return Err("The pattern is empty.".into());
@@ -704,6 +812,15 @@ impl Workspace {
         }
         Ok(s)
     }
+}
+
+/// An id as `run_command` gives it to background commands (it becomes part of a file name).
+fn background_id(id: &str) -> Result<String, String> {
+    let id = id.trim();
+    if id.is_empty() || id.len() > 40 || !id.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Err("Give the id run_command returned for the background command.".into());
+    }
+    Ok(id.to_string())
 }
 
 /// How a command ended.

@@ -23,6 +23,17 @@ For longer work on code:
 - **Undo.** Before the model writes or edits a file, the app keeps what it held. "Undo file
   changes" under an answer puts the files back as they were before that answer (and the ones
   after it). What commands change is not covered; use git for that.
+- **Long-running commands.** The model can start a command in the background (a dev server, a
+  watcher), read what it prints while it runs, and end it. Output of ordinary commands shows
+  in the chat as it is printed.
+- **Images and PDFs.** Attach them to a message (the Attach button, or drop them on the window);
+  the model can also read image and PDF files of the project. Needs a model that reads images.
+- **Slash commands.** Type `/` in the message box: `/help`, `/new`, `/compact`, `/undo`,
+  `/model <name>`, `/init`, the commands your organization defined, and your own: one Markdown
+  file per command in the project's `.agora/commands/` (also `.claude/commands/`) or in
+  `commands/` in the app's settings folder. `$ARGUMENTS` in the file stands for what you type
+  after the name; a first block between `---` lines may hold `description: …`. Administrators
+  can turn commands from files off.
 - **Sub-agents and long sessions** happen on the server: a model can hand parts of the work to
   sub-agents, reads run at the same time, and a conversation that outgrows the model's context
   is summarized and continues.
@@ -109,6 +120,8 @@ agora-agent status
 agora-agent ask --workspace ~/work/shop-api --yes "Run the tests and fix what fails"
 agora-agent serve
 agora-agent undo --workspace ~/work/shop-api    # put back the files the last answer changed
+agora-agent ask --attach error.png "What does this dialog mean?"
+agora-agent ask --workspace ~/work/shop-api "/review src/login.rs"   # a slash command
 ```
 
 Without `--yes`, calls the policy wants confirmed are declined.
@@ -149,11 +162,10 @@ whose model follows a script in the prompt; the test's comment says what it need
 
 ## Not there yet
 
-- Plan mode and task lists, hooks, skills, background commands, live command output for the
-  model, images as tool input
+- Plan mode and task lists, hooks, skills, notebooks
 
 - Installers and packages (cargo-packager, as DbCraft does), an app icon
-- Editing and branching of earlier messages, attachments, the knowledge toggle (use the web app)
+- Editing and branching of earlier messages, the knowledge toggle (use the web app)
 - Screenshots of pages for the model; the browser works on text
 - Syntax highlighting in code blocks
 - Windows and macOS were compiled by CI at best: the app was developed and run on Linux

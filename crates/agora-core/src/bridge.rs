@@ -223,7 +223,7 @@ fn session(
                         host.run(&call, &CallCtx { id: &call.id, chat: &call.chat_id, message: &call.message_id, cancel: &cancel, progress: &progress });
                     cancels.lock().expect("cancels").remove(&call.id);
                     let _ =
-                        out.send(json!({ "type": "result", "id": call.id, "content": result.content, "isError": result.is_error, "status": result.status }));
+                        out.send(json!({ "type": "result", "id": call.id, "content": result.content, "isError": result.is_error, "status": result.status, "media": result.media }));
                     events(BridgeEvent::CallFinished { id: call.id.clone(), status: result.status.to_string() });
                 });
             }

@@ -29,6 +29,10 @@ Options:
   --connectors           let the answer use every local connector
   --model <name>         model to ask (default: the server's default)
   --yes                  approve what would be asked for (default: decline)
+  --attach <file>        send an image or a PDF with the prompt (repeatable)
+
+A prompt that starts with /name uses a slash command of the organization, the project
+(.agora/commands/name.md) or your own (commands/name.md in the settings folder).
 ";
 
 /// Without a window nobody can be asked: `--yes` approves, otherwise calls that need
@@ -69,6 +73,7 @@ struct Options {
     connectors: bool,
     model: Option<String>,
     yes: bool,
+    attach: Vec<PathBuf>,
     rest: Vec<String>,
 }
 
@@ -82,6 +87,7 @@ fn options(args: &[String]) -> Result<Options, String> {
             "--browser" => o.browser = true,
             "--connectors" => o.connectors = true,
             "--yes" => o.yes = true,
+            "--attach" => o.attach.push(PathBuf::from(it.next().ok_or("--attach needs a file")?)),
             s if s.starts_with("--") => return Err(format!("unknown option {s}")),
             _ => o.rest.push(a.clone()),
         }
@@ -232,7 +238,27 @@ fn run(args: &[String]) -> Result<(), String> {
                 connectors: if o.connectors { policy.connectors.iter().map(|c| c.id.clone()).collect() } else { vec![] },
                 workspace: host.workspace_info(),
             };
-            let msg = SendMessage { content: prompt, parent_id: None, model_id: model, web_search: false, knowledge: false, desktop: Some(wanted) };
+            // a slash command stands for its prompt
+            let prompt = match agora_core::commands::parse(&prompt) {
+                Some((name, args)) => {
+                    let all = agora_core::commands::available(&policy, o.workspace.as_deref(), &paths.config_dir.join("commands"));
+                    let cmd = all.iter().find(|c| c.name == name).ok_or(format!("there is no command /{name}"))?;
+                    let text = cmd.prompt.as_deref().ok_or(format!("/{name} only works in the app's window"))?;
+                    agora_core::commands::expand(text, args)
+                }
+                None => prompt,
+            };
+            let attachments = o.attach.iter().map(|p| agora_core::api::Attachment::from_file(p)).collect::<Result<Vec<_>, _>>()?;
+            let msg = SendMessage {
+                content: prompt,
+                parent_id: None,
+                model_id: model,
+                web_search: false,
+                knowledge: false,
+                desktop: Some(wanted),
+                attachments,
+                command: None,
+            };
             let failed = AtomicBool::new(false);
             client
                 .send(&chat.id, &msg, |ev| {

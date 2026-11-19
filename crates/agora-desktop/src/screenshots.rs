@@ -77,6 +77,7 @@ fn signed_in() -> State {
             provider: "Anthropic".into(),
             tools: true,
             web_search: true,
+            vision: true,
         }],
         model: "m1".into(),
         chats: ["Fix the flaky login test", "Release notes for 2.4", "Compare the two vendor offers", "Why is the build slow?"]
@@ -180,6 +181,30 @@ fn chat_with_tools() {
         let mut h = harness(s, dark);
         save(&mut h, if dark { "chat-dark" } else { "chat-light" });
     }
+}
+
+#[test]
+fn slash_commands_and_attachments() {
+    let _lock = render_lock();
+    let mut s = signed_in();
+    s.chat = conversation();
+    s.input = "/re".into();
+    s.attachments =
+        vec![agora_core::api::Attachment { name: "error-screenshot.png".into(), media_type: "image/png".into(), data: String::new(), size: 482_113 }];
+    s.policy.general.commands = vec![agora_core::protocol::SlashCommand {
+        name: "release".into(),
+        description: "Write release notes from the merged pull requests".into(),
+        prompt: "Write release notes.".into(),
+    }];
+    s.commands = agora_core::commands::available(&s.policy, None, std::path::Path::new("/nonexistent"));
+    s.commands.push(agora_core::commands::Command {
+        name: "review".into(),
+        description: "Review a file for bugs".into(),
+        prompt: Some("Review $ARGUMENTS".into()),
+        source: agora_core::commands::Source::Project,
+    });
+    let mut h = harness(s, true);
+    save(&mut h, "commands");
 }
 
 #[test]

@@ -23,11 +23,24 @@ pub struct General {
     pub max_tool_calls: u32,
     pub tool_timeout_secs: u64,
     pub subagents: bool,
+    /// the organization's slash commands
+    pub commands: Vec<SlashCommand>,
+    /// may commands come from files of the project and the person?
+    pub file_commands: bool,
+}
+
+/// `/name` stands for `prompt`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SlashCommand {
+    pub name: String,
+    pub description: String,
+    pub prompt: String,
 }
 
 impl Default for General {
     fn default() -> Self {
-        General { max_tool_calls: 60, tool_timeout_secs: 600, subagents: true }
+        General { max_tool_calls: 60, tool_timeout_secs: 600, subagents: true, commands: vec![], file_commands: true }
     }
 }
 

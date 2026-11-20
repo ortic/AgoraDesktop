@@ -59,6 +59,10 @@ pub struct Config {
     pub browser_path: String,
     /// Run the automated browser without a window.
     pub browser_headless: bool,
+    /// The project (on the server) whose chats are shown and new chats belong to; empty: all chats.
+    pub project: String,
+    /// The folder on this computer that goes with a project: project id → path.
+    pub project_folders: std::collections::BTreeMap<String, String>,
 }
 
 impl Config {
@@ -78,7 +82,11 @@ impl Config {
         !self.server.is_empty() && !self.device_id.is_empty()
     }
 
+    /// Opening a folder while a project is chosen ties the two together on this computer.
     pub fn open_workspace(&mut self, path: &str) {
+        if !self.project.is_empty() && !path.is_empty() {
+            self.project_folders.insert(self.project.clone(), path.to_string());
+        }
         self.workspace = path.to_string();
         self.recent_workspaces.retain(|p| p != path);
         if !path.is_empty() {
@@ -165,5 +173,15 @@ mod tests {
         c.open_workspace("/a");
         assert_eq!(c.recent_workspaces, ["/a", "/b"]);
         assert_eq!(c.workspace, "/a");
+        assert!(c.project_folders.is_empty());
+        // with a project chosen, the folder is remembered for it
+        c.project = "p1".into();
+        c.open_workspace("/b");
+        c.project = "p2".into();
+        c.open_workspace("");
+        assert_eq!(c.project_folders.get("p1").map(String::as_str), Some("/b"));
+        assert_eq!(c.project_folders.len(), 1);
+        let back: Config = toml::from_str(&toml::to_string_pretty(&c).unwrap()).unwrap();
+        assert_eq!(back, c);
     }
 }

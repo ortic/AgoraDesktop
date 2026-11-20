@@ -30,6 +30,7 @@ Options:
   --model <name>         model to ask (default: the server's default)
   --yes                  approve what would be asked for (default: decline)
   --attach <file>        send an image or a PDF with the prompt (repeatable)
+  --project <name>       put the chat in this project on the server (its instructions and files apply)
 
 A prompt that starts with /name uses a slash command of the organization, the project
 (.agora/commands/name.md) or your own (commands/name.md in the settings folder).
@@ -74,6 +75,7 @@ struct Options {
     model: Option<String>,
     yes: bool,
     attach: Vec<PathBuf>,
+    project: Option<String>,
     rest: Vec<String>,
 }
 
@@ -87,6 +89,7 @@ fn options(args: &[String]) -> Result<Options, String> {
             "--browser" => o.browser = true,
             "--connectors" => o.connectors = true,
             "--yes" => o.yes = true,
+            "--project" => o.project = Some(it.next().ok_or("--project needs a name")?.clone()),
             "--attach" => o.attach.push(PathBuf::from(it.next().ok_or("--attach needs a file")?)),
             s if s.starts_with("--") => return Err(format!("unknown option {s}")),
             _ => o.rest.push(a.clone()),
@@ -231,7 +234,15 @@ fn run(args: &[String]) -> Result<(), String> {
                 }
                 None => None,
             };
-            let chat = client.create_chat(model.as_deref()).map_err(|e| e.to_string())?;
+            let project = match &o.project {
+                Some(name) => {
+                    let all = client.projects().map_err(|e| e.to_string())?;
+                    let found = all.iter().find(|p| &p.id == name || &p.name == name).or_else(|| all.iter().find(|p| p.name.eq_ignore_ascii_case(name)));
+                    Some(found.ok_or(format!("no project called {name}"))?.id.clone())
+                }
+                None => None,
+            };
+            let chat = client.create_chat(model.as_deref(), project.as_deref()).map_err(|e| e.to_string())?;
             let wanted = Wanted {
                 code: o.workspace.is_some(),
                 browser: o.browser,

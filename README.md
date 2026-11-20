@@ -28,6 +28,10 @@ For longer work on code:
   it gets what was printed so far while the command goes on, so it can end a build that has
   already failed or carry on once a server is up. Commands can also be started in the
   background (dev servers, watchers) and read later.
+- **Projects.** The list above the chats chooses one of your projects on the server (made in the
+  web app: instructions and files the model gets with every message). Its chats are shown, new
+  chats go into it, and the folder open with it is opened again when you choose it.
+  `agora-agent ask --project <name>` does the same from a terminal.
 - **Images and PDFs.** Attach them to a message (the Attach button, or drop them on the window);
   the model can also read image and PDF files of the project. Needs a model that reads images.
 - **Slash commands.** Type `/` in the message box: `/help`, `/new`, `/compact`, `/undo`,
@@ -126,6 +130,7 @@ agora-agent ask --workspace ~/work/shop-api --yes "Run the tests and fix what fa
 agora-agent serve
 agora-agent undo --workspace ~/work/shop-api    # put back the files the last answer changed
 agora-agent ask --attach error.png "What does this dialog mean?"
+agora-agent ask --project "Website relaunch" "Draft the launch mail"
 agora-agent ask --workspace ~/work/shop-api "/review src/login.rs"   # a slash command
 ```
 

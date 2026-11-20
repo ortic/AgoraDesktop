@@ -8,7 +8,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agora_core::api::{Attachment, ChatDetail, ChatSummary, Client, LoginStart, LoginState, Me, Message, Model, SendMessage, User};
+use agora_core::api::{Attachment, ChatDetail, ChatSummary, Client, LoginStart, LoginState, Me, Message, Model, ProjectSummary, SendMessage, User};
 use agora_core::bridge::{Bridge, BridgeEvent};
 use agora_core::commands::{self, Command};
 use agora_core::config::{self, Config, Paths};
@@ -27,6 +27,7 @@ pub enum Event {
     /// any more.
     Session(Result<(Me, Vec<Model>), (bool, String)>),
     Chats(Result<Vec<ChatSummary>, String>),
+    Projects(Result<Vec<ProjectSummary>, String>),
     Chat(String, Result<ChatDetail, String>),
     /// A new chat got its id (its first message is on the way).
     ChatCreated(String),
@@ -123,6 +124,10 @@ pub struct State {
     /// id of the model messages go to
     pub model: String,
     pub chats: Vec<ChatSummary>,
+    /// the projects on the server the person can use
+    pub projects: Vec<ProjectSummary>,
+    /// id of the project whose chats are shown and new chats belong to; empty: all chats
+    pub project: String,
     pub search: String,
     pub chat: OpenChat,
     pub input: String,
@@ -240,6 +245,7 @@ impl App {
             signin: SignIn { server: cfg.server.clone(), ..Default::default() },
             server: cfg.server.clone(),
             model: cfg.model.clone(),
+            project: cfg.project.clone(),
             workspace_path: cfg.workspace.clone(),
             recent_workspaces: cfg.recent_workspaces.clone(),
             theme: cfg.theme.clone(),
@@ -350,6 +356,7 @@ impl App {
                 }
             }
         });
+        self.load_projects();
         self.load_chats();
         let (tx, ctx) = (Mutex::new(self.tx.clone()), self.ctx.clone());
         self.bridge = Some(Bridge::start(client.ws_url(), client.token().unwrap_or_default().to_string(), self.host.clone(), move |e| {
@@ -398,8 +405,39 @@ impl App {
 
     pub fn load_chats(&mut self) {
         let Some(client) = self.client.clone() else { return };
-        let search = self.s.search.clone();
-        self.spawn(move || Event::Chats(client.chats(&search).map_err(|e| e.to_string())));
+        let (search, project) = (self.s.search.clone(), self.s.project.clone());
+        self.spawn(move || Event::Chats(client.chats(&search, Some(&project)).map_err(|e| e.to_string())));
+    }
+
+    pub fn load_projects(&mut self) {
+        let Some(client) = self.client.clone() else { return };
+        self.spawn(move || Event::Projects(client.projects().map_err(|e| e.to_string())));
+    }
+
+    /// Shows the chats of a project (empty: all chats). New chats belong to it, and the folder
+    /// last opened with it on this computer is opened again.
+    pub fn choose_project(&mut self, id: &str) {
+        if self.s.project == id {
+            return;
+        }
+        self.s.project = id.to_string();
+        self.cfg.project = id.to_string();
+        self.save_config();
+        if self.client.is_none() {
+            return;
+        }
+        self.new_chat();
+        self.load_chats();
+        match self.cfg.project_folders.get(id).cloned() {
+            Some(folder) if folder != self.s.workspace_path && Path::new(&folder).is_dir() => self.open_workspace(&folder),
+            Some(_) => {}
+            // the folder that is open goes with a project that has none yet
+            None if !id.is_empty() && self.s.workspace.is_some() => {
+                self.cfg.project_folders.insert(id.to_string(), self.s.workspace_path.clone());
+                self.save_config();
+            }
+            None => {}
+        }
     }
 
     pub fn new_chat(&mut self) {
@@ -448,9 +486,9 @@ impl App {
             self.new_chat();
         }
         self.s.chats.retain(|c| c.id != id);
-        let id = id.to_string();
+        let (id, project) = (id.to_string(), self.s.project.clone());
         self.spawn(move || match client.delete_chat(&id) {
-            Ok(()) => Event::Chats(client.chats("").map_err(|e| e.to_string())),
+            Ok(()) => Event::Chats(client.chats("", Some(&project)).map_err(|e| e.to_string())),
             Err(e) => Event::Notice(e.to_string()),
         });
     }
@@ -577,6 +615,7 @@ impl App {
         // shown until the server's `start` event replaces it
         self.s.chat.streaming = Some(String::new());
         let chat_id = self.s.chat.id.clone();
+        let project = self.s.project.clone();
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         std::thread::spawn(move || {
             let send = |e: Event| {
@@ -585,7 +624,7 @@ impl App {
             };
             let chat = match chat_id {
                 Some(id) => id,
-                None => match client.create_chat(msg.model_id.as_deref()) {
+                None => match client.create_chat(msg.model_id.as_deref(), Some(&project)) {
                     Ok(c) => {
                         send(Event::ChatCreated(c.id.clone()));
                         c.id
@@ -748,6 +787,15 @@ impl App {
             Event::Session(Err((false, e))) => self.s.notice = Some(e),
             Event::Chats(Ok(chats)) => self.s.chats = chats,
             Event::Chats(Err(e)) => self.s.notice = Some(e),
+            Event::Projects(Ok(projects)) => {
+                self.s.projects = projects;
+                // a project that is gone, or no longer shared: back to all chats
+                if !self.s.project.is_empty() && !self.s.projects.iter().any(|p| p.id == self.s.project) {
+                    self.choose_project("");
+                }
+            }
+            // a server without projects: the app works as before
+            Event::Projects(Err(_)) => self.s.projects.clear(),
             Event::Chat(id, result) => {
                 if self.s.chat.id.as_deref() != Some(&id) {
                     return;

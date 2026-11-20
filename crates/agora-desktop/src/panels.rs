@@ -81,6 +81,34 @@ impl App {
             }
         });
         ui.add_space(4.0);
+        // projects on the server: the chats shown, and where new chats go
+        if !self.s.projects.is_empty() {
+            let current = self.s.projects.iter().find(|p| p.id == self.s.project).map(|p| p.name.clone()).unwrap_or_else(|| "All chats".to_string());
+            let mut chosen = None;
+            let combo = egui::ComboBox::from_id_salt("project").selected_text(current).width(ui.available_width()).truncate().show_ui(ui, |ui| {
+                if ui.selectable_label(self.s.project.is_empty(), "All chats").clicked() {
+                    chosen = Some(String::new());
+                }
+                ui.separator();
+                for p in &self.s.projects {
+                    let label = if p.mine { p.name.clone() } else { format!("{} · {}", p.name, p.owner) };
+                    let row = ui.selectable_label(p.id == self.s.project, label);
+                    let row = if p.description.is_empty() { row } else { row.on_hover_text(&p.description) };
+                    if row.clicked() {
+                        chosen = Some(p.id.clone());
+                    }
+                }
+            });
+            let hint = "A project's chats are answered with its instructions and files. New chats go into the project chosen here; \
+                        the folder open with a project is opened again when you choose it. Projects are made in the web app.";
+            if combo.response.on_hover_text(hint).clicked() {
+                self.load_projects();
+            }
+            if let Some(id) = chosen {
+                self.choose_project(&id);
+            }
+            ui.add_space(4.0);
+        }
         let search = ui.add(egui::TextEdit::singleline(&mut self.s.search).hint_text("Search chats").desired_width(f32::INFINITY));
         if search.changed() {
             self.load_chats();
@@ -90,15 +118,27 @@ impl App {
         egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 if self.s.chats.is_empty() {
-                    ui.weak(if self.s.search.trim().is_empty() { "No chats yet." } else { "Nothing found." });
+                    ui.weak(if !self.s.search.trim().is_empty() {
+                        "Nothing found."
+                    } else if self.s.project.is_empty() {
+                        "No chats yet."
+                    } else {
+                        "No chats in this project yet."
+                    });
                 }
                 let mut open = None;
                 let mut delete = None;
                 let current = self.s.chat.id.clone();
+                let all = self.s.project.is_empty();
                 for c in &self.s.chats {
                     let selected = current.as_deref() == Some(c.id.as_str());
                     let title = if c.pinned { format!("★ {}", c.title) } else { c.title.clone() };
                     let row = ui.add_sized([ui.available_width(), 26.0], egui::Button::selectable(selected, RichText::new(title)).truncate().right_text(""));
+                    // among all chats, which project one belongs to
+                    let row = match c.project.as_deref().filter(|_| all) {
+                        Some(p) => row.on_hover_text(format!("In the project {p}")),
+                        None => row,
+                    };
                     if row.clicked() {
                         open = Some(c.id.clone());
                     }

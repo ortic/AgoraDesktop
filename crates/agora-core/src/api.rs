@@ -75,6 +75,21 @@ pub struct ChatSummary {
     pub pinned: bool,
     pub model_id: Option<String>,
     pub updated_at: String,
+    pub project_id: Option<String>,
+    /// the project's name
+    pub project: Option<String>,
+}
+
+/// Chats that belong together on the server, with instructions and files the model gets.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ProjectSummary {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    /// made by the person signed in
+    pub mine: bool,
+    pub owner: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
@@ -353,17 +368,27 @@ impl Client {
 
     // ---- chats ----
 
-    pub fn chats(&self, search: &str) -> ApiResult<Vec<ChatSummary>> {
+    /// The person's chats; `project`: only those of that project.
+    pub fn chats(&self, search: &str, project: Option<&str>) -> ApiResult<Vec<ChatSummary>> {
         let q: String = url::form_urlencoded::byte_serialize(search.trim().as_bytes()).collect();
-        self.get(&format!("/chats?limit=200&q={q}"))
+        let project: String = project
+            .filter(|p| !p.is_empty())
+            .map(|p| format!("&project={}", url::form_urlencoded::byte_serialize(p.as_bytes()).collect::<String>()))
+            .unwrap_or_default();
+        self.get(&format!("/chats?limit=200&q={q}{project}"))
+    }
+
+    /// The person's projects and those shared with them.
+    pub fn projects(&self) -> ApiResult<Vec<ProjectSummary>> {
+        self.get("/projects")
     }
 
     pub fn chat(&self, id: &str) -> ApiResult<ChatDetail> {
         self.get(&format!("/chats/{id}"))
     }
 
-    pub fn create_chat(&self, model_id: Option<&str>) -> ApiResult<Chat> {
-        self.post("/chats", &json!({ "modelId": model_id }))
+    pub fn create_chat(&self, model_id: Option<&str>, project: Option<&str>) -> ApiResult<Chat> {
+        self.post("/chats", &json!({ "modelId": model_id, "projectId": project.filter(|p| !p.is_empty()) }))
     }
 
     pub fn rename_chat(&self, id: &str, title: &str) -> ApiResult<Chat> {

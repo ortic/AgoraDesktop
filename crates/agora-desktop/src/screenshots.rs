@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 
-use agora_core::api::{ChatSummary, LoginStart, Me, Message, Model, User};
+use agora_core::api::{ChatSummary, LoginStart, Me, Message, Model, ProjectSummary, User};
 use agora_core::protocol::{BrowserPolicy, Call, CodePolicy, Connector, Policy, WorkspaceInfo};
 use agora_core::tools::{ConnectorState, describe};
 use egui_kittest::Harness;
@@ -85,6 +85,17 @@ fn signed_in() -> State {
             .enumerate()
             .map(|(i, t)| ChatSummary { id: format!("c{i}"), title: t.to_string(), pinned: i == 1, ..Default::default() })
             .collect(),
+        projects: [("p1", "Shop API", true), ("p2", "Staff handbook", false)]
+            .iter()
+            .map(|(id, name, mine)| ProjectSummary {
+                id: id.to_string(),
+                name: name.to_string(),
+                mine: *mine,
+                owner: "Grace Hopper".into(),
+                ..Default::default()
+            })
+            .collect(),
+        project: "p1".into(),
         connection: Connection::Online,
         policy: policy(),
         workspace_path: "/home/ada/work/shop-api".into(),

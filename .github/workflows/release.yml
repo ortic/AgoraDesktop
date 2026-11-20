@@ -1,0 +1,66 @@
+name: Release
+
+# A tag `v*` builds the Windows programs and attaches them to a release of that name.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --title "Agora Desktop ${GITHUB_REF_NAME#v}" --notes "$(cat <<'NOTES'
+          Agora Desktop for Windows: `agora-desktop.exe` (the app) and `agora-agent.exe` (the same without a window), in one zip per processor.
+
+          - **x64**: Intel and AMD processors
+          - **arm64**: Windows on ARM (Snapdragon and similar)
+
+          Unzip anywhere and start `agora-desktop.exe`; there is no installer. The programs aren't signed, so Windows SmartScreen asks before the first start ("More info" → "Run anyway").
+
+          Dev containers need Docker: Docker Desktop, or Docker Engine inside WSL with *Settings → Run dev containers inside WSL*.
+          NOTES
+          )"
+
+  windows:
+    needs: release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            name: x64
+          - target: aarch64-pc-windows-msvc
+            name: arm64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      # no Visual C++ runtime to install on the person's computer
+      - run: cargo build --release --workspace --bins --target ${{ matrix.target }}
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+      - name: Package and upload
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $dir = "AgoraDesktop-$env:GITHUB_REF_NAME-windows-${{ matrix.name }}"
+          New-Item -ItemType Directory $dir | Out-Null
+          $out = "target/${{ matrix.target }}/release"
+          Copy-Item "$out/agora-desktop.exe", "$out/agora-agent.exe", README.md, LICENSE-MIT, LICENSE-APACHE $dir
+          Compress-Archive -Path $dir -DestinationPath "$dir.zip"
+          (Get-FileHash "$dir.zip" -Algorithm SHA256).Hash.ToLower() + "  $dir.zip" | Out-File -Encoding ascii "$dir.zip.sha256"
+          gh release upload $env:GITHUB_REF_NAME "$dir.zip" "$dir.zip.sha256" --clobber

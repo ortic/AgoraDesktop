@@ -59,6 +59,12 @@ pub struct Config {
     pub browser_path: String,
     /// Run the automated browser without a window.
     pub browser_headless: bool,
+    /// Windows: run dev containers through the Docker inside WSL instead of one on Windows.
+    pub wsl: bool,
+    /// The WSL distribution to use (empty: WSL's default).
+    pub wsl_distro: String,
+    /// Windows: start local connectors inside WSL as well.
+    pub wsl_connectors: bool,
     /// The project (on the server) whose chats are shown and new chats belong to; empty: all chats.
     pub project: String,
     /// The folder on this computer that goes with a project: project id → path.
@@ -76,6 +82,11 @@ impl Config {
         fs::write(&tmp, toml::to_string_pretty(self)?)?;
         fs::rename(&tmp, paths.config_file())?;
         Ok(())
+    }
+
+    /// The WSL setting as the tools take it.
+    pub fn wsl(&self) -> Option<crate::tools::wsl::Wsl> {
+        (self.wsl && crate::tools::wsl::available()).then(|| crate::tools::wsl::Wsl { distro: self.wsl_distro.clone(), connectors: self.wsl_connectors })
     }
 
     pub fn signed_in(&self) -> bool {

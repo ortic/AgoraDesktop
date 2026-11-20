@@ -28,6 +28,7 @@ pub enum Event {
     Session(Result<(Me, Vec<Model>), (bool, String)>),
     Chats(Result<Vec<ChatSummary>, String>),
     Projects(Result<Vec<ProjectSummary>, String>),
+    WslDistros(Result<Vec<String>, String>),
     /// A project was made here; with it, what couldn't be added of its files.
     ProjectCreated(Result<(ProjectSummary, Vec<String>), String>),
     /// Files chosen for the project being made.
@@ -132,6 +133,12 @@ pub struct State {
     pub projects: Vec<ProjectSummary>,
     /// id of the project whose chats are shown and new chats belong to; empty: all chats
     pub project: String,
+    /// Windows: run dev containers (and connectors) inside WSL
+    pub wsl: bool,
+    pub wsl_distro: String,
+    pub wsl_connectors: bool,
+    /// the WSL distributions found, or why none
+    pub wsl_distros: Option<Result<Vec<String>, String>>,
     /// the server has projects (an older one doesn't)
     pub projects_known: bool,
     /// the project being made in the "New project" dialog
@@ -246,6 +253,7 @@ impl App {
     fn build(ctx: &egui::Context, paths: Option<Paths>) -> App {
         theme::install(ctx);
         let cfg = paths.as_ref().map(Config::load).unwrap_or_default();
+        agora_core::tools::wsl::set(cfg.wsl());
         theme::set_theme(ctx, &cfg.theme);
         let (tx, rx) = mpsc::channel();
         let approver = Arc::new(WindowApprover { tx: Mutex::new(tx.clone()), ctx: ctx.clone() });
@@ -262,6 +270,9 @@ impl App {
         };
         host.set_browser(&cfg.browser_path, cfg.browser_headless);
         let s = State {
+            wsl: cfg.wsl,
+            wsl_distro: cfg.wsl_distro.clone(),
+            wsl_connectors: cfg.wsl_connectors,
             signin: SignIn { server: cfg.server.clone(), ..Default::default() },
             server: cfg.server.clone(),
             model: cfg.model.clone(),
@@ -294,6 +305,9 @@ impl App {
         self.cfg.theme = self.s.theme.clone();
         self.cfg.browser_path = self.s.browser_path.clone();
         self.cfg.browser_headless = self.s.browser_headless;
+        self.cfg.wsl = self.s.wsl;
+        self.cfg.wsl_distro = self.s.wsl_distro.clone();
+        self.cfg.wsl_connectors = self.s.wsl_connectors;
         if let Some(paths) = &self.paths
             && let Err(e) = self.cfg.save(paths)
         {
@@ -778,6 +792,24 @@ impl App {
         theme::set_theme(&self.ctx, &self.s.theme);
         self.host.set_browser(&self.s.browser_path, self.s.browser_headless);
         self.save_config();
+        // where our tools run changed: the project's container is another one now, and the
+        // connectors start again where they should
+        let wsl = self.cfg.wsl();
+        if wsl != agora_core::tools::wsl::get() {
+            agora_core::tools::wsl::set(wsl);
+            if self.s.workspace.is_some() || self.s.workspace_error.is_some() {
+                let path = self.s.workspace_path.clone();
+                self.open_workspace(&path);
+            }
+            for id in self.s.connectors.iter().map(|c| c.id.clone()).collect::<Vec<_>>() {
+                self.restart_connector(&id);
+            }
+        }
+    }
+
+    /// Looks up the WSL distributions for the settings.
+    pub fn load_wsl_distros(&mut self) {
+        self.spawn(|| Event::WslDistros(agora_core::tools::wsl::distros()));
     }
 
     // ---- events ----
@@ -829,6 +861,7 @@ impl App {
             Event::Session(Err((false, e))) => self.s.notice = Some(e),
             Event::Chats(Ok(chats)) => self.s.chats = chats,
             Event::Chats(Err(e)) => self.s.notice = Some(e),
+            Event::WslDistros(found) => self.s.wsl_distros = Some(found),
             Event::ProjectCreated(Ok((made, failed))) => {
                 self.s.new_project = None;
                 if !self.s.projects.iter().any(|p| p.id == made.id) {

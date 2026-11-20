@@ -98,9 +98,28 @@ impl Server {
         if command.is_empty() {
             return Err("the connector has no command".into());
         }
-        let args: Vec<String> = c.config["args"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(expand_home)).collect();
+        let wsl = super::wsl::get().filter(|w| w.connectors);
+        // inside WSL, `~` is the home folder there: the shell that starts the connector fills it in
+        let args: Vec<String> = c.config["args"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|a| a.as_str().map(|a| if wsl.is_some() { a.to_string() } else { expand_home(a) }))
+            .collect();
         // npx, uvx and friends are .cmd files on Windows: they start through the shell
-        let mut cmd = if cfg!(windows) {
+        let mut cmd = if let Some(w) = &wsl {
+            // a login shell, so that what the person installed (npx, uvx) is on the PATH; `env`
+            // sets what the connector is given, since Windows' environment doesn't cross over
+            let mut k = super::wsl::command(w, "sh");
+            k.args(["-lc", WSL_START, "sh", "env"]);
+            for (name, v) in c.config["env"].as_object().into_iter().flatten() {
+                if let Some(v) = v.as_str() {
+                    k.arg(format!("{name}={v}"));
+                }
+            }
+            k.arg(&command);
+            k
+        } else if cfg!(windows) {
             let mut k = Command::new("cmd");
             k.arg("/C").arg(&command);
             k
@@ -120,7 +139,7 @@ impl Server {
         }
         let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
-                format!("`{command}` isn't installed on this computer (or not on the PATH)")
+                format!("`{}` isn't installed on this computer (or not on the PATH)", if wsl.is_some() { "wsl.exe" } else { command.as_str() })
             } else {
                 format!("`{command}` can't be started: {e}")
             }
@@ -314,6 +333,9 @@ fn write_line(stdin: &Mutex<ChildStdin>, msg: &Value) -> Result<(), String> {
 }
 
 /// `~/x` → the home folder's `x`.
+/// Starts what it is given as arguments, with a leading `~/` of each replaced by the home folder.
+const WSL_START: &str = r#"for a; do case $a in "~/"*) a="$HOME/${a#"~/"}";; esac; set -- "$@" "$a"; shift; done; exec "$@""#;
+
 fn expand_home(s: &str) -> String {
     match s.strip_prefix("~/") {
         Some(rest) => match std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {

@@ -101,6 +101,7 @@ fn options(args: &[String]) -> Result<Options, String> {
 fn run(args: &[String]) -> Result<(), String> {
     let paths = Paths::detect().map_err(|e| e.to_string())?;
     let mut cfg = Config::load(&paths);
+    agora_core::tools::wsl::set(cfg.wsl());
     let Some(command) = args.first() else {
         print!("{USAGE}");
         return Ok(());
@@ -186,6 +187,13 @@ fn run(args: &[String]) -> Result<(), String> {
                 }
             }));
             host.set_browser(&cfg.browser_path, cfg.browser_headless || std::env::var_os("AGORA_BROWSER_HEADLESS").is_some());
+            if let Some(w) = cfg.wsl() {
+                eprintln!(
+                    "[wsl] dev containers{} run inside WSL{}",
+                    if w.connectors { " and connectors" } else { "" },
+                    if w.distro.is_empty() { String::new() } else { format!(" ({})", w.distro) }
+                );
+            }
             // the first policy and the connectors' tools must be at the server before a prompt goes out
             let ready = Arc::new((Mutex::new(None::<Result<Policy, String>>), std::sync::Condvar::new()));
             let seen = ready.clone();

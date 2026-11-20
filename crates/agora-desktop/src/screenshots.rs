@@ -219,6 +219,19 @@ fn slash_commands_and_attachments() {
     save(&mut h, "commands");
 }
 
+/// The settings; the WSL part shows on Windows (here: with `AGORA_WSL_EXE` set).
+#[test]
+fn settings() {
+    let _lock = render_lock();
+    let mut s = signed_in();
+    s.settings_open = true;
+    s.wsl = true;
+    s.wsl_connectors = true;
+    s.wsl_distros = Some(Ok(vec!["Ubuntu".into(), "Debian".into()]));
+    let mut h = harness(s, false);
+    save(&mut h, "settings");
+}
+
 #[test]
 fn new_project() {
     let _lock = render_lock();

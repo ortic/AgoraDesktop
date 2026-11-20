@@ -357,7 +357,7 @@ impl Workspace {
             docker(&["pull", "-q", &self.image])?;
         }
         progress(&format!("Creating the dev container ({})…\n", self.image));
-        let mount = format!("{}:{MOUNT}", self.folder.display());
+        let mount = format!("{}:{MOUNT}", super::wsl::mount_source(&self.folder)?);
         let mut args: Vec<String> =
             ["run", "-d", "--name", &self.container, "--label", "agora.desktop=1", "--init", "-v", &mount, "-w", MOUNT].iter().map(|s| s.to_string()).collect();
         args.extend(["--label".to_string(), format!("agora.network={}", if policy.network { "on" } else { "off" })]);
@@ -399,15 +399,20 @@ impl Workspace {
             return;
         }
         self.user = None;
-        #[cfg(unix)]
-        if let Some((uid, gid)) = host_owner()
+        // who the project's files belong to: the person here, or their user inside WSL
+        let wsl = super::wsl::get();
+        let owner = match &wsl {
+            Some(w) => super::wsl::owner(w),
+            None => host_owner(),
+        };
+        if let Some((uid, gid)) = owner
             && uid != 0
         {
             if let Ok(out) = docker(&["exec", &self.container, "sh", "-c", &format!("getent passwd {uid} | cut -d: -f1")])
                 && !out.trim().is_empty()
             {
                 self.user = Some(out.trim().to_string());
-            } else if cfg!(target_os = "linux") && docker(&["exec", &self.container, "id", "-u"]).is_ok_and(|o| o.trim() == "0") {
+            } else if (cfg!(target_os = "linux") || wsl.is_some()) && docker(&["exec", &self.container, "id", "-u"]).is_ok_and(|o| o.trim() == "0") {
                 self.owner = Some((uid, gid));
             }
         }
@@ -1051,22 +1056,26 @@ fn host_owner() -> Option<(u32, u32)> {
     std::fs::metadata(std::env::var_os("HOME")?).ok().map(|m| (m.uid(), m.gid()))
 }
 
+#[cfg(not(unix))]
+fn host_owner() -> Option<(u32, u32)> {
+    None
+}
+
+/// docker on this computer, or the one inside WSL when the app is set to run there.
 fn docker_command() -> Command {
-    #[allow(unused_mut)]
-    let mut c = Command::new(std::env::var("AGORA_DOCKER").unwrap_or_else(|_| "docker".into()));
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // no console window flashing up
-        c.creation_flags(0x0800_0000);
+    let program = std::env::var("AGORA_DOCKER").unwrap_or_else(|_| "docker".into());
+    match super::wsl::get() {
+        Some(w) => super::wsl::command(&w, &program),
+        None => super::wsl::quiet(Command::new(program)),
     }
-    c
 }
 
 /// Runs docker and returns its output, or what it said went wrong.
 pub fn docker(args: &[&str]) -> Result<String, String> {
     let out = docker_command().args(args).stdin(Stdio::null()).output().map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
+        if super::wsl::get().is_some() {
+            format!("WSL can't be started ({e}). Install it with `wsl --install`, or turn off \"Run inside WSL\" in the settings.")
+        } else if e.kind() == std::io::ErrorKind::NotFound {
             "Docker isn't installed (or not on the PATH). Dev containers need Docker Desktop, Docker Engine or Podman's docker command.".to_string()
         } else {
             format!("docker can't be started: {e}")
@@ -1078,6 +1087,9 @@ pub fn docker(args: &[&str]) -> Result<String, String> {
     let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
     Err(if err.contains("Cannot connect to the Docker daemon") || err.contains("docker daemon is not running") || err.contains("error during connect") {
         "Docker isn't running. Start Docker and try again.".into()
+    } else if super::wsl::get().is_some() && (err.contains("docker: not found") || err.contains("No such file or directory") || err.contains("0x8007")) {
+        // wsl.exe says so in its own words when the program doesn't exist in the distribution
+        "Docker isn't installed inside WSL. Install Docker Engine in your distribution (or turn on Docker Desktop's WSL integration for it), or turn off \"Run inside WSL\" in the settings.".into()
     } else if err.is_empty() {
         format!("docker {} failed", args.first().unwrap_or(&""))
     } else {

@@ -7,6 +7,7 @@ pub mod checkpoints;
 pub mod code;
 pub mod collect;
 pub mod mcp;
+pub mod wsl;
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;

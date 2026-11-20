@@ -174,6 +174,9 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if icon_button(ui, Icon::Settings, "Settings").clicked() {
                     self.s.settings_open = true;
+                    if agora_core::tools::wsl::available() {
+                        self.load_wsl_distros();
+                    }
                 }
             });
         });
@@ -624,6 +627,46 @@ impl App {
                     .on_hover_text("Path of the browser's program, if the app shouldn't pick one")
                     .lost_focus();
                 changed |= ui.checkbox(&mut self.s.browser_headless, "Without a window (you won't see what the model does in it)").changed();
+                if agora_core::tools::wsl::available() {
+                    ui.add_space(6.0);
+                    ui.label("Windows Subsystem for Linux");
+                    changed |= ui
+                        .checkbox(&mut self.s.wsl, "Run dev containers inside WSL")
+                        .on_hover_text(
+                            "Uses the Docker installed in your WSL distribution instead of one on Windows, so Docker Desktop isn't needed. \
+                             Project folders can be on Windows drives or inside WSL (\\\\wsl.localhost\\…); inside WSL is much faster.",
+                        )
+                        .changed();
+                    if self.s.wsl {
+                        ui.indent("wsl", |ui| {
+                            match &self.s.wsl_distros {
+                                Some(Ok(list)) => {
+                                    let shown = if self.s.wsl_distro.is_empty() { format!("WSL's default ({})", list[0]) } else { self.s.wsl_distro.clone() };
+                                    ui.horizontal(|ui| {
+                                        ui.label("Distribution");
+                                        egui::ComboBox::from_id_salt("wsl-distro").selected_text(shown).show_ui(ui, |ui| {
+                                            changed |=
+                                                ui.selectable_value(&mut self.s.wsl_distro, String::new(), format!("WSL's default ({})", list[0])).changed();
+                                            for d in list {
+                                                changed |= ui.selectable_value(&mut self.s.wsl_distro, d.clone(), d).changed();
+                                            }
+                                        });
+                                    });
+                                }
+                                Some(Err(e)) => {
+                                    ui.colored_label(ui.visuals().error_fg_color, e);
+                                }
+                                None => {
+                                    ui.weak("Looking for distributions…");
+                                }
+                            }
+                            changed |= ui
+                                .checkbox(&mut self.s.wsl_connectors, "Start local connectors inside WSL too")
+                                .on_hover_text("Their commands (npx, uvx, …) must be installed in the distribution. The browser always runs on Windows.")
+                                .changed();
+                        });
+                    }
+                }
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     if ui.button("Close").clicked() {

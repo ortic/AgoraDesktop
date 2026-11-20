@@ -120,6 +120,18 @@ On Linux, commands run as the container's user with your user id when the image 
 files are yours. In images with only root, what root creates in the project is handed to you
 after each command.
 
+### On Windows: inside WSL
+
+*Settings → Windows Subsystem for Linux → Run dev containers inside WSL* makes the app use the
+Docker of a WSL distribution (`wsl.exe -d <distribution> --exec docker …`) instead of one on
+Windows, so Docker Desktop isn't needed: install Docker Engine in the distribution. Project
+folders can be on a Windows drive (`C:\work\shop` is mounted from `/mnt/c/work/shop`) or inside
+WSL (`\\wsl.localhost\Ubuntu\home\you\shop`, which is much faster); a folder of another
+distribution than the chosen one is refused. *Start local connectors inside WSL too* runs their
+commands there through a login shell, with the connector's environment; `~/` in their arguments
+is the home folder in WSL. The browser always runs on Windows. `agora-agent` follows the same
+settings (`wsl`, `wsl_distro`, `wsl_connectors` in `config.toml`).
+
 ## Without a window
 
 `agora-agent` signs a computer in and runs the same tools, for build machines or for testing:
@@ -179,6 +191,10 @@ whose model follows a script in the prompt; the test's comment says what it need
 - Editing and branching of earlier messages, the knowledge toggle (use the web app)
 - Screenshots of pages for the model; the browser works on text
 - Syntax highlighting in code blocks
+- Running inside WSL was never tried on Windows: on Linux, a stand-in for `wsl.exe` showed that
+  every docker call and connector start goes through it, and the code type-checks for Windows
+  (`x86_64-pc-windows-gnu`). How `wsl.exe` behaves with a stopped distribution, with paths that
+  have unusual characters, and with long-running `docker exec` streams is unverified
 - Windows and macOS were compiled by CI at best: the app was developed and run on Linux
 
 ## Known weaknesses

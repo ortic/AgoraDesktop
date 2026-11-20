@@ -10,7 +10,7 @@ use agora_core::tools::{ConnectorState, describe};
 use egui_kittest::Harness;
 use serde_json::json;
 
-use crate::app::{Activity, App, Connection, Container, OpenChat, Screen, State};
+use crate::app::{Activity, App, Connection, Container, NewProject, OpenChat, Screen, State};
 
 fn out_dir() -> Option<PathBuf> {
     std::env::var_os("AGORA_SCREENSHOTS").map(PathBuf::from)
@@ -96,6 +96,7 @@ fn signed_in() -> State {
             })
             .collect(),
         project: "p1".into(),
+        projects_known: true,
         connection: Connection::Online,
         policy: policy(),
         workspace_path: "/home/ada/work/shop-api".into(),
@@ -219,6 +220,21 @@ fn slash_commands_and_attachments() {
 }
 
 #[test]
+fn new_project() {
+    let _lock = render_lock();
+    let mut s = signed_in();
+    s.new_project = Some(NewProject {
+        name: "Checkout rewrite".into(),
+        description: "Moving the checkout to the new payment provider".into(),
+        instructions: "We write Rust 2024. Money is always in minor units.\nAsk before changing the public API.".into(),
+        files: vec!["/home/ada/docs/payment-api.pdf".into(), "/home/ada/docs/decisions.md".into()],
+        ..Default::default()
+    });
+    let mut h = harness(s, true);
+    save(&mut h, "new-project");
+}
+
+#[test]
 fn new_chat_and_restricted_account() {
     let _lock = render_lock();
     let mut h = harness(signed_in(), true);
@@ -312,4 +328,34 @@ fn live() {
     wait_until(&mut h, "the chat list", |a| !a.s.chats.is_empty());
     save(&mut h, "live-done");
     std::fs::remove_file(std::path::Path::new(&workspace).join("gui.txt")).unwrap();
+}
+
+/// Making a project in the window of the real app, against a running Agora (as `live`):
+/// `AGORA_E2E_FILE` is a text file to add to it.
+#[test]
+#[ignore = "needs a running Agora server with a scripted model"]
+fn live_project() {
+    use egui_kittest::kittest::Queryable;
+    let _lock = render_lock();
+    let paths = agora_core::config::Paths::detect().unwrap();
+    let file = std::path::PathBuf::from(std::env::var("AGORA_E2E_FILE").expect("AGORA_E2E_FILE"));
+    let mut h = Harness::builder().with_size(egui::vec2(1320.0, 860.0)).with_pixels_per_point(1.5).wgpu().build_eframe(|cc| App::new(cc, Some(paths)));
+    wait_until(&mut h, "the session", |a| a.s.me.is_some() && !a.s.model.is_empty() && a.s.projects_known);
+    let name = format!("Made in the window {}", std::process::id());
+    h.state_mut().s.new_project =
+        Some(NewProject { name: name.clone(), instructions: "WINDOW-INSTR".into(), files: vec![file, "/nonexistent/gone.txt".into()], ..Default::default() });
+    h.run_steps(3);
+    save(&mut h, "live-new-project");
+    h.get_by_label("Create").click();
+    wait_until(&mut h, "the project", |a| a.s.new_project.is_none());
+    let made = h.state().s.projects.iter().find(|p| p.name == name).cloned().expect("the project is in the list");
+    assert_eq!(h.state().s.project, made.id, "the new project is the one chosen");
+    assert!(h.state().s.notice.as_deref().is_some_and(|n| n.contains("gone.txt")), "{:?}", h.state().s.notice);
+    // a chat started now belongs to it
+    h.state_mut().s.input = "hello from the new project".into();
+    h.state_mut().send();
+    wait_until(&mut h, "the answer", |a| a.s.chat.streaming.is_none() && a.s.chat.messages.len() == 2);
+    wait_until(&mut h, "the chat list", |a| a.s.chats.len() == 1);
+    assert_eq!(h.state().s.chats[0].project_id.as_deref(), Some(made.id.as_str()));
+    save(&mut h, "live-project-chat");
 }

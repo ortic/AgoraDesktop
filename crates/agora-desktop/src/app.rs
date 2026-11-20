@@ -28,6 +28,10 @@ pub enum Event {
     Session(Result<(Me, Vec<Model>), (bool, String)>),
     Chats(Result<Vec<ChatSummary>, String>),
     Projects(Result<Vec<ProjectSummary>, String>),
+    /// A project was made here; with it, what couldn't be added of its files.
+    ProjectCreated(Result<(ProjectSummary, Vec<String>), String>),
+    /// Files chosen for the project being made.
+    ProjectFiles(Vec<PathBuf>),
     Chat(String, Result<ChatDetail, String>),
     /// A new chat got its id (its first message is on the way).
     ChatCreated(String),
@@ -128,6 +132,10 @@ pub struct State {
     pub projects: Vec<ProjectSummary>,
     /// id of the project whose chats are shown and new chats belong to; empty: all chats
     pub project: String,
+    /// the server has projects (an older one doesn't)
+    pub projects_known: bool,
+    /// the project being made in the "New project" dialog
+    pub new_project: Option<NewProject>,
     pub search: String,
     pub chat: OpenChat,
     pub input: String,
@@ -165,6 +173,18 @@ pub struct State {
     pub browser_headless: bool,
     pub side_open: bool,
     pub md: markdown::Cache,
+}
+
+/// What the "New project" dialog holds.
+#[derive(Default, Clone, PartialEq)]
+pub struct NewProject {
+    pub name: String,
+    pub description: String,
+    pub instructions: String,
+    /// files to add: text of any kind, images, PDFs
+    pub files: Vec<PathBuf>,
+    pub busy: bool,
+    pub error: Option<String>,
 }
 
 /// Asks in the window: the call's thread waits for the person's answer.
@@ -412,6 +432,28 @@ impl App {
     pub fn load_projects(&mut self) {
         let Some(client) = self.client.clone() else { return };
         self.spawn(move || Event::Projects(client.projects().map_err(|e| e.to_string())));
+    }
+
+    /// Makes the project of the "New project" dialog on the server, with its files.
+    pub fn create_project(&mut self) {
+        let Some(client) = self.client.clone() else { return };
+        let Some(p) = self.s.new_project.as_mut() else { return };
+        if p.name.trim().is_empty() || p.busy {
+            return;
+        }
+        p.busy = true;
+        p.error = None;
+        let p = p.clone();
+        self.spawn(move || {
+            Event::ProjectCreated(client.create_project(p.name.trim(), p.description.trim(), p.instructions.trim()).map_err(|e| e.to_string()).map(|made| {
+                let failed = p.files.iter().filter_map(|f| client.add_project_file(&made.id, f).err()).collect();
+                (made, failed)
+            }))
+        });
+    }
+
+    pub fn pick_project_files(&mut self) {
+        self.spawn(move || Event::ProjectFiles(rfd::FileDialog::new().set_title("Files for the project").pick_files().unwrap_or_default()));
     }
 
     /// Shows the chats of a project (empty: all chats). New chats belong to it, and the folder
@@ -787,7 +829,34 @@ impl App {
             Event::Session(Err((false, e))) => self.s.notice = Some(e),
             Event::Chats(Ok(chats)) => self.s.chats = chats,
             Event::Chats(Err(e)) => self.s.notice = Some(e),
+            Event::ProjectCreated(Ok((made, failed))) => {
+                self.s.new_project = None;
+                if !self.s.projects.iter().any(|p| p.id == made.id) {
+                    self.s.projects.push(made.clone());
+                }
+                self.choose_project(&made.id);
+                self.load_projects();
+                if !failed.is_empty() {
+                    self.s.notice = Some(format!("The project was made, but not every file could be added. {}", failed.join(" ")));
+                }
+            }
+            Event::ProjectCreated(Err(e)) => {
+                if let Some(p) = self.s.new_project.as_mut() {
+                    p.busy = false;
+                    p.error = Some(e);
+                }
+            }
+            Event::ProjectFiles(files) => {
+                if let Some(p) = self.s.new_project.as_mut() {
+                    for f in files {
+                        if !p.files.contains(&f) {
+                            p.files.push(f);
+                        }
+                    }
+                }
+            }
             Event::Projects(Ok(projects)) => {
+                self.s.projects_known = true;
                 self.s.projects = projects;
                 // a project that is gone, or no longer shared: back to all chats
                 if !self.s.project.is_empty() && !self.s.projects.iter().any(|p| p.id == self.s.project) {
@@ -795,7 +864,10 @@ impl App {
                 }
             }
             // a server without projects: the app works as before
-            Event::Projects(Err(_)) => self.s.projects.clear(),
+            Event::Projects(Err(_)) => {
+                self.s.projects_known = false;
+                self.s.projects.clear();
+            }
             Event::Chat(id, result) => {
                 if self.s.chat.id.as_deref() != Some(&id) {
                     return;

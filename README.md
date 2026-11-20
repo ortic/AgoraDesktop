@@ -28,8 +28,9 @@ For longer work on code:
   it gets what was printed so far while the command goes on, so it can end a build that has
   already failed or carry on once a server is up. Commands can also be started in the
   background (dev servers, watchers) and read later.
-- **Projects.** The list above the chats chooses one of your projects on the server (made in the
-  web app: instructions and files the model gets with every message). Its chats are shown, new
+- **Projects.** The list above the chats chooses one of your projects on the server
+  (instructions and files the model gets with every message), and "New project…" in it makes
+  one: name, instructions, files. Sharing and later changes happen in the web app. Its chats are shown, new
   chats go into it, and the folder open with it is opened again when you choose it.
   `agora-agent ask --project <name>` does the same from a terminal.
 - **Images and PDFs.** Attach them to a message (the Attach button, or drop them on the window);

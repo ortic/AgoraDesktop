@@ -82,7 +82,7 @@ impl App {
         });
         ui.add_space(4.0);
         // projects on the server: the chats shown, and where new chats go
-        if !self.s.projects.is_empty() {
+        if self.s.projects_known {
             let current = self.s.projects.iter().find(|p| p.id == self.s.project).map(|p| p.name.clone()).unwrap_or_else(|| "All chats".to_string());
             let mut chosen = None;
             let combo = egui::ComboBox::from_id_salt("project").selected_text(current).width(ui.available_width()).truncate().show_ui(ui, |ui| {
@@ -98,9 +98,16 @@ impl App {
                         chosen = Some(p.id.clone());
                     }
                 }
+                if !self.s.projects.is_empty() {
+                    ui.separator();
+                }
+                if ui.selectable_label(false, "New project…").clicked() {
+                    self.s.new_project = Some(Default::default());
+                }
             });
             let hint = "A project's chats are answered with its instructions and files. New chats go into the project chosen here; \
-                        the folder open with a project is opened again when you choose it. Projects are made in the web app.";
+                        the folder open with a project is opened again when you choose it. Sharing a project and changing it \
+                        happens in the web app.";
             if combo.response.on_hover_text(hint).clicked() {
                 self.load_projects();
             }
@@ -482,6 +489,84 @@ impl App {
             });
             if close {
                 self.s.confirm_undo = None;
+            }
+        }
+        if self.s.new_project.is_some() {
+            let (mut create, mut close, mut pick) = (false, false, false);
+            let folder = self.s.workspace.as_ref().map(|w| w.name.clone());
+            let p = self.s.new_project.as_mut().expect("checked");
+            egui::Modal::new(egui::Id::new("new-project")).show(&ctx, |ui| {
+                ui.set_width(460.0);
+                ui.label(RichText::new("New project").heading());
+                ui.weak("Chats that belong together. The model gets the project's instructions and files with every message in it.");
+                ui.add_space(8.0);
+                ui.label("Name");
+                let name = ui.add(egui::TextEdit::singleline(&mut p.name).desired_width(f32::INFINITY).char_limit(120));
+                if p.name.is_empty() && p.files.is_empty() && !p.busy {
+                    name.request_focus();
+                }
+                ui.add_space(4.0);
+                ui.label("What it is for (optional)");
+                ui.add(egui::TextEdit::singleline(&mut p.description).desired_width(f32::INFINITY).char_limit(500));
+                ui.add_space(4.0);
+                ui.label("Instructions (optional)");
+                ui.add(
+                    egui::TextEdit::multiline(&mut p.instructions)
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(5)
+                        .hint_text("What the model should know and do in every chat of this project"),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label("Files (optional)");
+                    if ui
+                        .small_button("Add…")
+                        .on_hover_text("Text files of any kind, images and PDFs. The model gets all of them with every message.")
+                        .clicked()
+                    {
+                        pick = true;
+                    }
+                });
+                let mut remove = None;
+                for (i, f) in p.files.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                        ui.label(RichText::new(name).small()).on_hover_text(f.display().to_string());
+                        if ui.small_button("×").on_hover_text("Don't add this file").clicked() {
+                            remove = Some(i);
+                        }
+                    });
+                }
+                if let Some(i) = remove {
+                    p.files.remove(i);
+                }
+                if let Some(folder) = &folder {
+                    ui.add_space(4.0);
+                    ui.weak(format!("The open folder ({folder}) will go with this project on this computer."));
+                }
+                if let Some(e) = &p.error {
+                    ui.add_space(4.0);
+                    ui.colored_label(ui.visuals().error_fg_color, e);
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let ready = !p.name.trim().is_empty() && !p.busy;
+                    if ui.add_enabled(ready, egui::Button::new(if p.busy { "Creating…" } else { "Create" })).clicked() {
+                        create = true;
+                    }
+                    if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        close = true;
+                    }
+                });
+            });
+            if pick {
+                self.pick_project_files();
+            }
+            if create {
+                self.create_project();
+            }
+            if close {
+                self.s.new_project = None;
             }
         }
         if let Some((id, title)) = self.s.confirm_delete.clone() {

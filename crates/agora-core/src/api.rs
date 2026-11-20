@@ -378,6 +378,24 @@ impl Client {
         self.get(&format!("/chats?limit=200&q={q}{project}"))
     }
 
+    /// Makes a project of the person's own.
+    pub fn create_project(&self, name: &str, description: &str, instructions: &str) -> ApiResult<ProjectSummary> {
+        self.post("/projects", &json!({ "name": name, "description": description, "instructions": instructions }))
+    }
+
+    /// Adds a file to a project: text of any kind, an image or a PDF.
+    pub fn add_project_file(&self, project: &str, path: &std::path::Path) -> Result<(), String> {
+        use base64::Engine;
+        let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
+        let size = std::fs::metadata(path).map_err(|e| format!("{name}: {e}"))?.len();
+        if size > 20 * 1024 * 1024 {
+            return Err(format!("{name}: too large (at most 20 MB)"));
+        }
+        let bytes = std::fs::read(path).map_err(|e| format!("{name}: {e}"))?;
+        let body = json!({ "name": name, "mediaType": media_type(&name).unwrap_or_default(), "data": base64::engine::general_purpose::STANDARD.encode(bytes) });
+        self.post::<Value>(&format!("/projects/{project}/files"), &body).map(|_| ()).map_err(|e| e.to_string())
+    }
+
     /// The person's projects and those shared with them.
     pub fn projects(&self) -> ApiResult<Vec<ProjectSummary>> {
         self.get("/projects")

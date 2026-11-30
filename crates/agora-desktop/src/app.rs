@@ -149,6 +149,8 @@ pub struct State {
     pub focus_input: bool,
     pub web: bool,
     pub use_code: bool,
+    /// work in the cloud environment on the server (instead of the dev container here)
+    pub use_cloud: bool,
     pub use_browser: bool,
     pub use_connectors: HashSet<String>,
     pub connection: Connection,
@@ -556,13 +558,15 @@ impl App {
     /// The tools of this computer the next answer may use.
     pub fn wanted(&self) -> Option<Wanted> {
         let p = &self.s.policy;
-        let code = self.s.use_code && p.code.is_some() && self.s.workspace.is_some();
+        let cloud = self.s.use_cloud && p.cloud;
+        let code = !cloud && self.s.use_code && p.code.is_some() && self.s.workspace.is_some();
         let browser = self.s.use_browser && p.browser.is_some();
         let connectors: Vec<String> = p.connectors.iter().filter(|c| self.s.use_connectors.contains(&c.id)).map(|c| c.id.clone()).collect();
-        if !code && !browser && connectors.is_empty() {
+        if !code && !cloud && !browser && connectors.is_empty() {
             return None;
         }
-        Some(Wanted { code, browser, connectors, workspace: if code { self.host.workspace_info().or_else(|| self.s.workspace.clone()) } else { None } })
+        let workspace = if code { self.host.workspace_info().or_else(|| self.s.workspace.clone()) } else { None };
+        Some(Wanted { code, browser, connectors, workspace, cloud })
     }
 
     /// Finds the slash commands again (the policy, the project or the files may have changed).

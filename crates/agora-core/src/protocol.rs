@@ -15,6 +15,8 @@ pub struct Policy {
     /// Browser automation, when granted.
     pub browser: Option<BrowserPolicy>,
     pub connectors: Vec<Connector>,
+    /// May work in a cloud environment on the server instead of on this computer.
+    pub cloud: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
@@ -189,6 +191,8 @@ pub struct Wanted {
     pub connectors: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace: Option<WorkspaceInfo>,
+    /// the code tools act in the person's cloud environment on the server, not here
+    pub cloud: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]

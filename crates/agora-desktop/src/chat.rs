@@ -244,9 +244,12 @@ impl App {
             let _ = m;
             chip(ui, &mut self.s.web, Icon::Search, "Web", "Let the model search the web", true);
         }
+        let cloud = self.s.policy.cloud && self.s.use_cloud;
         if self.s.policy.code.is_some() {
-            let ready = self.s.workspace.is_some() && !offline && model_tools;
-            let why = if self.s.workspace.is_none() {
+            let ready = self.s.workspace.is_some() && !offline && model_tools && !cloud;
+            let why = if cloud {
+                "Server is on: the model works in your cloud environment instead"
+            } else if self.s.workspace.is_none() {
                 "Open a project folder on the right first"
             } else if offline {
                 "Not connected to the server right now"
@@ -258,6 +261,20 @@ impl App {
             let mut on = self.s.use_code && ready;
             if chip(ui, &mut on, Icon::Terminal, "Code", why, ready) {
                 self.s.use_code = on;
+            }
+        }
+        if self.s.policy.cloud {
+            let ready = !offline && model_tools;
+            let why = if offline {
+                "Not connected to the server right now"
+            } else if !model_tools {
+                "This model can't use tools"
+            } else {
+                "Let the model work on code in your cloud environment: a virtual machine on the server that keeps running when this computer is off (the chat's project has a folder there)"
+            };
+            let mut on = self.s.use_cloud && ready;
+            if chip(ui, &mut on, Icon::Container, "Server", why, ready) {
+                self.s.use_cloud = on;
             }
         }
         if self.s.policy.browser.is_some() {

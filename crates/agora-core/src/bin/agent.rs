@@ -256,6 +256,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 browser: o.browser,
                 connectors: if o.connectors { policy.connectors.iter().map(|c| c.id.clone()).collect() } else { vec![] },
                 workspace: host.workspace_info(),
+                cloud: false,
             };
             // a slash command stands for its prompt
             let prompt = match agora_core::commands::parse(&prompt) {

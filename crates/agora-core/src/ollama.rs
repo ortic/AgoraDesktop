@@ -154,7 +154,8 @@ pub fn shared(sharing: &Sharing) -> Vec<LocalModel> {
 
 /// The message that tells the server what this computer shares now.
 pub fn models_message(models: &[LocalModel]) -> Value {
-    json!({ "type": "models", "models": models })
+    // `modelRequests`: this app answers `model_request` (any kind of model, binary answers)
+    json!({ "type": "models", "models": models, "modelRequests": true })
 }
 
 fn failure(status: u16, message: &str) -> [Value; 2] {

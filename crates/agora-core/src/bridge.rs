@@ -178,10 +178,13 @@ fn serve_model_request(host: &Host, msg: &Value, cancel: &AtomicBool, out: &mpsc
         _ => None,
     };
     let lease = match managed {
-        Some(_) => match host.servers().acquire(model, cancel, &|state| send("model_status", json!({ "state": state }))) {
-            Ok(l) => Some(l),
-            Err(e) => return fail(e),
-        },
+        // (how long a start or a wait for room may take, so the server waits that much longer)
+        Some(s) => {
+            match host.servers().acquire(model, cancel, &|state| send("model_status", json!({ "state": state, "timeoutSeconds": s.start_timeout_seconds }))) {
+                Ok(l) => Some(l),
+                Err(e) => return fail(e),
+            }
+        }
         None => {
             send("model_status", json!({ "state": "running" }));
             None
@@ -540,6 +543,7 @@ mod tests {
         let types: Vec<&str> = msgs.iter().map(|m| m["type"].as_str().unwrap()).collect();
         assert_eq!(types, ["model_status", "model_status", "model_response_head", "model_response_end"]);
         assert_eq!((msgs[0]["state"].as_str(), msgs[1]["state"].as_str()), (Some("starting"), Some("running")));
+        assert_eq!(msgs[0]["timeoutSeconds"], 30);
         assert_eq!(msgs[2]["headers"]["content-type"], "audio/mpeg");
         let body: Vec<u8> = got
             .iter()

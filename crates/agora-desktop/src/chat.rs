@@ -256,7 +256,16 @@ impl App {
             }
             if let Some(notice) = self.s.notice.clone() {
                 ui.horizontal_wrapped(|ui| {
-                    ui.colored_label(ui.visuals().warn_fg_color, notice);
+                    ui.colored_label(ui.visuals().warn_fg_color, &notice);
+                    // a notice about another chat leads there
+                    let target = self.s.notice_chat.as_ref().filter(|(text, _)| *text == notice).map(|(_, id)| id.clone());
+                    if let Some(id) = target.filter(|id| self.s.chat.id.as_deref() != Some(id.as_str()))
+                        && ui.link("Open it").clicked()
+                    {
+                        self.s.notice = None;
+                        self.s.notice_chat = None;
+                        self.open_chat(&id);
+                    }
                     if ui.small_button("×").clicked() {
                         self.s.notice = None;
                     }

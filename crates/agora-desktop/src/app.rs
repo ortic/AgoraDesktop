@@ -256,6 +256,8 @@ pub struct State {
     pub approvals: VecDeque<(ApprovalRequest, Sender<Decision>)>,
     pub activity: VecDeque<Activity>,
     pub notice: Option<String>,
+    /// the chat a notice is about (its text, the chat's id): the notice links to it while it is shown
+    pub notice_chat: Option<(String, String)>,
     pub settings_open: bool,
     pub confirm_delete: Option<(String, String)>,
     /// answers of the open chat whose file changes can be undone
@@ -1619,8 +1621,17 @@ impl App {
                         continue;
                     }
                     let title = self.s.chats.iter().find(|x| &x.id == c).map(|x| x.title.clone()).unwrap_or_else(|| "A chat".into());
-                    self.s.notice = Some(format!("“{title}” waits for you to allow a tool call."));
+                    let text = format!("“{title}” waits for you to allow a tool call.");
+                    self.s.notice_chat = Some((text.clone(), c.clone()));
+                    self.s.notice = Some(text);
                     self.ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
+                }
+                // the call was answered elsewhere (the web app, another computer): the notice is old news
+                if let Some((text, _)) = self.s.notice_chat.clone().filter(|(_, c)| !now.contains(c)) {
+                    if self.s.notice.as_deref() == Some(text.as_str()) {
+                        self.s.notice = None;
+                    }
+                    self.s.notice_chat = None;
                 }
                 let open = self.s.chat.id.clone().unwrap_or_default();
                 let changed_here = now.contains(&open) != self.s.waiting.contains(&open);

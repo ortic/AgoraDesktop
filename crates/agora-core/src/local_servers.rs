@@ -520,19 +520,21 @@ impl Manager {
 
     /// Takes a new budget and list (as saved in the settings). Servers that run and are
     /// configured the same go on running; the others are stopped.
-    /// Entries that fail [`ServerConfig::check`] are left out.
+    /// Entries that fail [`ServerConfig::check`], or repeat an id or model of an earlier one,
+    /// are left out.
     pub fn configure(&self, budget_gb: f64, servers: &[ServerConfig]) {
-        let servers: Vec<ServerConfig> = servers
-            .iter()
-            .filter(|c| match c.check() {
-                Ok(()) => true,
-                Err(e) => {
-                    tracing::warn!("local server left out: {e}");
-                    false
-                }
-            })
-            .cloned()
-            .collect();
+        let mut kept: Vec<ServerConfig> = Vec::new();
+        for c in servers {
+            let problem = c
+                .check()
+                .err()
+                .or_else(|| kept.iter().any(|k| k.id == c.id || k.model == c.model).then(|| format!("{}: its id or model is used by an earlier entry", c.id)));
+            match problem {
+                None => kept.push(c.clone()),
+                Some(e) => tracing::warn!("local server left out: {e}"),
+            }
+        }
+        let servers = kept;
         let servers = &servers[..];
         let mut stop = vec![];
         {
@@ -1150,8 +1152,11 @@ http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
     }
 
     #[cfg(unix)]
-    pub(crate) fn free_port() -> u16 {
-        std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    /// `n` different free ports (the listeners are held until all are chosen: macOS may give
+    /// the same port to two binds in a row).
+    pub(crate) fn free_ports<const N: usize>() -> [u16; N] {
+        let held: Vec<_> = (0..N).map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap()).collect();
+        std::array::from_fn(|i| held[i].local_addr().unwrap().port())
     }
 
     #[cfg(unix)]
@@ -1162,7 +1167,8 @@ http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
         }
         let dir = std::env::temp_dir().join(format!("agora-local-servers-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let cfg = python_server(&dir, free_port());
+        let [port] = free_ports();
+        let cfg = python_server(&dir, port);
         let m = Manager::new();
         m.configure(10.0, std::slice::from_ref(&cfg));
         assert_eq!(m.list()[0].state, State::Stopped);
@@ -1203,6 +1209,9 @@ http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
         assert_eq!(m.list()[0].state, State::Stopped);
         assert!(!healthy(&cfg), "the process is gone");
         // a command that doesn't exist fails with a message, and the next request tries again
+        // a second entry with the same id is left out
+        m.configure(10.0, &[cfg.clone(), cfg.clone()]);
+        assert_eq!(m.list().len(), 1);
         let mut broken = cfg.clone();
         broken.command = "/nonexistent/server".into();
         m.configure(10.0, &[broken.clone()]);
@@ -1225,8 +1234,9 @@ http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
         }
         let dir = std::env::temp_dir().join(format!("agora-local-budget-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let a = python_server(&dir, free_port());
-        let b = python_server(&dir, free_port());
+        let [pa, pb] = free_ports();
+        let a = python_server(&dir, pa);
+        let b = python_server(&dir, pb);
         let m = Manager::new();
         m.configure(8.0, &[a.clone(), b.clone()]);
         let lease_a = m.acquire(&a.model, &AtomicBool::new(false), &|_| {}).unwrap();

@@ -485,7 +485,7 @@ fn session(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::local_servers::tests::{free_port, python_server};
+    use crate::local_servers::tests::{free_ports, python_server};
     use crate::tools::{ApprovalRequest, Approver, Decision};
 
     struct No;
@@ -513,8 +513,9 @@ mod tests {
         }
         let dir = std::env::temp_dir().join(format!("agora-bridge-models-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let tts = python_server(&dir, free_port());
-        let mut chat = python_server(&dir, free_port());
+        let [p1, p2] = free_ports();
+        let tts = python_server(&dir, p1);
+        let mut chat = python_server(&dir, p2);
         chat.kind = Kind::Chat;
         chat.context_length = Some(131072);
         let host = Host::new(crate::config::Paths { config_dir: dir.join("c"), data_dir: dir.join("d") }, Arc::new(No), |_| {});

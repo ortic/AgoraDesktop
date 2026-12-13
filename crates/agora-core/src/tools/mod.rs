@@ -134,12 +134,15 @@ pub struct Host {
     sharing: RwLock<crate::ollama::Sharing>,
     /// the model servers the app starts and stops
     servers: crate::local_servers::Manager,
+    /// the Ollama of this computer, started when it doesn't run
+    ollama: crate::ollama_server::Supervisor,
     events: Box<dyn Fn(HostEvent) + Send + Sync>,
 }
 
 impl Host {
     pub fn new(paths: Paths, approver: Arc<dyn Approver>, events: impl Fn(HostEvent) + Send + Sync + 'static) -> Host {
         let launch = browser::Launch { program: String::new(), profile: paths.browser_profile(), headless: false };
+        let ollama = crate::ollama_server::Supervisor::new(paths.log_dir().join("ollama.log"));
         Host {
             paths,
             policy: RwLock::new(Policy::default()),
@@ -152,6 +155,7 @@ impl Host {
             allowed: Mutex::new(HashSet::new()),
             sharing: RwLock::new(Default::default()),
             servers: crate::local_servers::Manager::new(),
+            ollama,
             events: Box::new(events),
         }
     }
@@ -171,6 +175,20 @@ impl Host {
     /// The model servers the app starts and stops.
     pub fn servers(&self) -> &crate::local_servers::Manager {
         &self.servers
+    }
+
+    /// The Ollama of this computer: started when shared models need it, stopped only if the
+    /// app started it.
+    pub fn ollama(&self) -> &crate::ollama_server::Supervisor {
+        &self.ollama
+    }
+
+    /// The models of the Ollama on this computer (for the settings and `agora-agent models`),
+    /// starting it first if it doesn't run and autostart is on.
+    pub fn ollama_models(&self) -> Result<Vec<crate::ollama::LocalModel>, String> {
+        let sharing = self.sharing();
+        self.ollama.ensure(&sharing)?;
+        crate::ollama::list(&sharing.url)
     }
 
     pub fn sharing(&self) -> crate::ollama::Sharing {
@@ -203,7 +221,20 @@ impl Host {
             })
             .collect();
         // a managed server wins over an Ollama model of the same name
-        for m in crate::ollama::shared(&sharing) {
+        // Ollama is started if need be (and, ended, once more); while it doesn't run none of
+        // its models are offered
+        let ollama = if sharing.models.is_empty() {
+            vec![]
+        } else {
+            match self.ollama.ensure(&sharing) {
+                Ok(()) => crate::ollama::shared(&sharing),
+                Err(e) => {
+                    tracing::info!("no Ollama models shared: {e}");
+                    vec![]
+                }
+            }
+        };
+        for m in ollama {
             if !out.iter().any(|o| o.model == m.model) {
                 out.push(m);
             }

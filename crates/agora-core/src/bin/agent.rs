@@ -23,6 +23,8 @@ const USAGE: &str = "agora-agent: Agora Desktop without a window
   agora-agent ask [options] <prompt>  send one prompt and print the answer
   agora-agent undo --workspace <dir>  put back the files the last answer wrote or edited there
   agora-agent models                  the models of the Ollama on this computer, and which are shared
+                                      (starts Ollama for the moment if it doesn't run and
+                                      ollama_autostart is on)
   agora-agent share [<name> …]        share these Ollama models or local servers (id or model) with
                                       the people of the server (none: share nothing); they answer
                                       while `serve` or the app runs
@@ -161,6 +163,11 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         "models" => {
             let sharing = cfg.sharing();
+            // an Ollama started here is stopped again when the command ends (`ollama` is dropped)
+            let ollama = agora_core::ollama_server::Supervisor::new(paths.log_dir().join("ollama.log"));
+            if !start_ollama(&ollama, &sharing)? {
+                return Ok(());
+            }
             let all = agora_core::ollama::list(&sharing.url)?;
             if all.is_empty() {
                 println!("Ollama at {} has no models: ollama pull <model>", sharing.base());
@@ -180,7 +187,12 @@ fn run(args: &[String]) -> Result<(), String> {
             }
             let ollama: Vec<String> = names.iter().filter(|n| !cfg.local_servers.iter().any(|s| &&s.id == n || &&s.model == n)).cloned().collect();
             if !ollama.is_empty() {
-                let all = agora_core::ollama::list(&cfg.ollama_url)?;
+                let sharing = cfg.sharing();
+                let supervisor = agora_core::ollama_server::Supervisor::new(paths.log_dir().join("ollama.log"));
+                if !start_ollama(&supervisor, &sharing)? {
+                    return Err("Ollama isn't installed, so it has no models to share".into());
+                }
+                let all = agora_core::ollama::list(&sharing.url)?;
                 if let Some(unknown) = ollama.iter().find(|n| !all.iter().any(|m| &m.model == *n)) {
                     return Err(format!("neither Ollama nor a local server has a model called {unknown}: see agora-agent models and agora-agent servers"));
                 }
@@ -302,6 +314,12 @@ fn run(args: &[String]) -> Result<(), String> {
                     let shared = host.shared_models();
                     let names = shared.iter().map(|m| m.model.as_str()).collect::<Vec<_>>().join(", ");
                     eprintln!("[shared models] {}", if shared.is_empty() { "none (agora-agent share <model>)" } else { &names });
+                    let ollama = host.ollama().status();
+                    if ollama.ours {
+                        eprintln!("[ollama] started Ollama (stopped again when serve ends; log: {})", host.ollama().log_path().display());
+                    } else if let Some(m) = ollama.message.filter(|_| !cfg.shared_models.is_empty()) {
+                        eprintln!("[ollama] {m}");
+                    }
                 }
                 if !cfg.local_servers.is_empty() {
                     let (_, budget) = host.servers().budget();
@@ -323,6 +341,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 eprintln!("Stopping the local servers…");
                 drop(bridge);
                 host.servers().stop_everything();
+                host.ollama().stop();
                 return Ok(());
             }
             // connectors report their tools right after the policy arrives
@@ -414,6 +433,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
             drop(bridge);
             host.shutdown();
+            host.ollama().stop();
             if failed.load(Ordering::SeqCst) { Err("the answer failed".into()) } else { Ok(()) }
         }
         "help" | "--help" | "-h" => {
@@ -421,6 +441,24 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         other => Err(format!("unknown command {other}\n\n{USAGE}")),
+    }
+}
+
+/// Makes sure Ollama answers, starting it if autostart is on: `false` (after saying so) when it
+/// isn't installed.
+fn start_ollama(ollama: &agora_core::ollama_server::Supervisor, sharing: &agora_core::ollama::Sharing) -> Result<bool, String> {
+    match ollama.ensure(sharing) {
+        Ok(()) => {
+            if ollama.status().ours {
+                println!("started Ollama (stopped again when this command ends; log: {})", ollama.log_path().display());
+            }
+            Ok(true)
+        }
+        Err(e) if agora_core::ollama_server::is_not_installed(&e) => {
+            println!("{e}");
+            Ok(false)
+        }
+        Err(e) => Err(e),
     }
 }
 

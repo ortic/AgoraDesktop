@@ -807,8 +807,12 @@ impl App {
                                             });
                                         });
                                     }
+                                    Some(Err(e)) if agora_core::ollama_server::is_not_installed(e) && self.s.shared_models.is_empty() => {
+                                        // nothing is missed: information, not an error
+                                        ui.label(RichText::new(e).weak());
+                                    }
                                     Some(Err(e)) => {
-                                        ui.colored_label(ui.visuals().error_fg_color, e);
+                                        ui.colored_label(ui.visuals().error_fg_color, e.lines().next().unwrap_or_default());
                                     }
                                     None => {
                                         ui.weak("Looking for distributions…");
@@ -843,6 +847,7 @@ impl App {
                                 self.load_ollama_models();
                             }
                         });
+                        changed |= self.ollama_row(ui);
                         match &self.s.ollama_models {
                             Some(Ok(list)) if list.is_empty() => {
                                 ui.weak("Ollama has no models yet: ollama pull <model>");
@@ -986,6 +991,63 @@ impl App {
 /// A row of widgets in the middle of the available width (its width is known from the frame
 /// before).
 impl App {
+    /// Ollama's own row: its state, Start / Stop / Log, and whether the app starts it. Returns
+    /// whether a setting changed.
+    fn ollama_row(&mut self, ui: &mut Ui) -> bool {
+        use agora_core::ollama_server::State as S;
+        let mut changed = false;
+        let host = self.host.clone();
+        let ollama = host.ollama();
+        let status = ollama.status();
+        let asking = self.s.ollama_models.is_none();
+        ui.horizontal(|ui| {
+            ui.label("Ollama");
+            let state = match status.state {
+                S::Running if status.ours => "running, started by this app".to_string(),
+                S::Running => "running, started elsewhere".to_string(),
+                S::Starting => "starting…".to_string(),
+                s => s.as_str().to_string(),
+            };
+            ui.weak(state);
+            if status.state == S::Starting || asking {
+                ui.spinner();
+            }
+            match status.state {
+                S::Running | S::Starting => {
+                    if status.ours && ui.small_button("Stop").on_hover_text("Stops the Ollama this app started").clicked() {
+                        let host = self.host.clone();
+                        // a polite stop may take a few seconds
+                        std::thread::spawn(move || host.ollama().stop());
+                    }
+                }
+                S::NotInstalled => {}
+                S::Stopped | S::Failed => {
+                    if ui.add_enabled(!asking, egui::Button::new("Start").small()).on_hover_text("Runs ollama serve").clicked() {
+                        self.load_ollama_models_with(true);
+                    }
+                }
+            }
+        });
+        changed |= ui
+            .checkbox(&mut self.s.ollama_autostart, "Start Ollama when it isn't running")
+            .on_hover_text("Runs ollama serve when shared models need it and stops it when the app closes. An Ollama you started yourself is never stopped.")
+            .changed();
+        if status.state == S::Failed
+            && let Some(m) = &status.message
+        {
+            ui.colored_label(ui.visuals().error_fg_color, m.lines().next().unwrap_or_default());
+        }
+        egui::CollapsingHeader::new(RichText::new("Log").small()).id_salt("ollama-log").show(ui, |ui| {
+            ui.weak(ollama.log_path().display().to_string());
+            egui::ScrollArea::vertical().id_salt("ollama-log-text").max_height(160.0).stick_to_bottom(true).show(ui, |ui| {
+                ui.label(RichText::new(ollama.log()).monospace().small());
+            });
+        });
+        // the state changes on its own (starting, ended)
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+        changed
+    }
+
     /// The model servers of `config.toml`: their state, Start / Stop / Pin / Log, and which
     /// are shared. Returns whether a setting changed.
     fn local_servers_ui(&mut self, ui: &mut Ui) -> bool {

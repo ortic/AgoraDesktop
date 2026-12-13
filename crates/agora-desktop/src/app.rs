@@ -217,6 +217,8 @@ pub struct State {
     /// where Ollama listens (empty: the usual place) and which of its models are shared
     pub ollama_url: String,
     pub shared_models: Vec<String>,
+    /// start Ollama when it doesn't run
+    pub ollama_autostart: bool,
     /// the models Ollama has, or why none
     pub ollama_models: Option<Result<Vec<LocalModel>, String>>,
     /// the address those were asked from
@@ -400,6 +402,7 @@ impl App {
         let s = State {
             ollama_url: cfg.ollama_url.clone(),
             shared_models: cfg.shared_models.clone(),
+            ollama_autostart: cfg.ollama_autostart.0,
             local_servers: cfg.local_servers.clone(),
             gpu_budget_gb: cfg.gpu_budget_gb,
             update_check: !cfg.no_update_check,
@@ -464,6 +467,7 @@ impl App {
         self.cfg.wsl_connectors = self.s.wsl_connectors;
         self.cfg.ollama_url = self.s.ollama_url.trim().to_string();
         self.cfg.shared_models = self.s.shared_models.clone();
+        self.cfg.ollama_autostart = agora_core::config::On(self.s.ollama_autostart);
         self.cfg.local_servers = self.s.local_servers.clone();
         self.cfg.gpu_budget_gb = self.s.gpu_budget_gb;
         self.cfg.no_update_check = !self.s.update_check;
@@ -1407,11 +1411,23 @@ impl App {
     }
 
     /// Asks Ollama for its models, for the settings.
-    pub fn load_ollama_models(&mut self) {
+    /// Starts Ollama first if it doesn't run and autostart is on (`by_hand`: Start was pressed).
+    pub fn load_ollama_models_with(&mut self, by_hand: bool) {
         let url = self.s.ollama_url.clone();
         self.s.ollama_models = None;
         self.s.ollama_asked = url.clone();
-        self.spawn(move || Event::OllamaModels(agora_core::ollama::list(&url)));
+        // as the settings show it now (saved at the end of the frame)
+        let sharing = agora_core::ollama::Sharing { url: url.clone(), autostart: self.s.ollama_autostart, ..self.host.sharing() };
+        let host = self.host.clone();
+        self.spawn(move || {
+            let ollama = host.ollama();
+            let started = if by_hand { ollama.start(&sharing) } else { ollama.ensure(&sharing) };
+            Event::OllamaModels(started.and_then(|()| agora_core::ollama::list(&url)))
+        });
+    }
+
+    pub fn load_ollama_models(&mut self) {
+        self.load_ollama_models_with(false);
     }
 
     // ---- updating the app ----
@@ -2079,6 +2095,8 @@ impl Drop for App {
         }
         self.bridge = None;
         self.host.shutdown();
+        // only an Ollama the app started
+        self.host.ollama().stop();
     }
 }
 

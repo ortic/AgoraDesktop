@@ -45,6 +45,10 @@ pub struct Sharing {
     /// empty: [`DEFAULT_URL`]
     pub url: String,
     pub models: Vec<String>,
+    /// start Ollama (on this computer) when it doesn't answer
+    pub autostart: bool,
+    /// the `ollama` program; empty: looked up
+    pub ollama_path: String,
     pub gpu_budget_gb: f64,
     pub servers: Vec<crate::local_servers::ServerConfig>,
 }

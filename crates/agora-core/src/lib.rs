@@ -8,6 +8,7 @@ pub mod commands;
 pub mod config;
 pub mod local_servers;
 pub mod ollama;
+pub mod ollama_server;
 pub mod protocol;
 pub mod tools;
 pub mod update;

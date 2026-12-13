@@ -129,7 +129,7 @@ impl Default for ServerConfig {
     }
 }
 
-fn loopback(url: &str) -> bool {
+pub(crate) fn loopback(url: &str) -> bool {
     let Ok(u) = url::Url::parse(url) else { return false };
     matches!(u.scheme(), "http" | "https")
         && match u.host() {
@@ -258,16 +258,16 @@ const LOG_LINES: usize = 200;
 /// How often `health` is asked while a server starts.
 const HEALTH_EVERY: Duration = Duration::from_secs(2);
 /// How long a stopped server gets before it is killed.
-const STOP_GRACE: Duration = Duration::from_secs(15);
+pub(crate) const STOP_GRACE: Duration = Duration::from_secs(15);
 
 /// A started process with its whole tree.
-struct Proc {
+pub(crate) struct Proc {
     child: Mutex<Child>,
-    pid: u32,
+    pub(crate) pid: u32,
 }
 
 impl Proc {
-    fn exited(&self) -> Option<String> {
+    pub(crate) fn exited(&self) -> Option<String> {
         match self.child.lock().expect("child").try_wait() {
             Ok(Some(status)) => Some(status.to_string()),
             Ok(None) => None,
@@ -276,7 +276,7 @@ impl Proc {
     }
 
     /// A polite stop first, then the whole process tree is killed after [`STOP_GRACE`].
-    fn stop(&self, grace: Duration) {
+    pub(crate) fn stop(&self, grace: Duration) {
         if self.exited().is_none() {
             let polite = signal_tree(self.pid, false);
             let until = Instant::now() + if polite { grace } else { Duration::ZERO };
@@ -293,7 +293,7 @@ impl Proc {
 }
 
 /// Asks (or forces) the process tree of `pid` to end; `false` when asking isn't possible.
-fn signal_tree(pid: u32, force: bool) -> bool {
+pub(crate) fn signal_tree(pid: u32, force: bool) -> bool {
     #[cfg(unix)]
     let mut cmd = {
         // the server was started as the leader of its own process group
@@ -768,12 +768,9 @@ fn push_log(log: &Mutex<VecDeque<String>>, line: String) {
     log.push_back(line);
 }
 
-fn spawn(cfg: &ServerConfig, log: &Arc<Mutex<VecDeque<String>>>) -> Result<Proc, String> {
-    let mut cmd = Command::new(cfg.program());
-    cmd.args(&cfg.args).envs(&cfg.env).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    if !cfg.cwd.is_empty() {
-        cmd.current_dir(&cfg.cwd);
-    }
+/// Starts `cmd` as the leader of a process group of its own (Unix) or without a console window
+/// (Windows), so its whole tree can be stopped and Ctrl+C of a terminal doesn't reach it.
+pub(crate) fn spawn_detached(cmd: &mut Command) -> std::io::Result<Child> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -784,7 +781,22 @@ fn spawn(cfg: &ServerConfig, log: &Arc<Mutex<VecDeque<String>>>) -> Result<Proc,
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    let mut child = cmd.spawn().map_err(|e| format!("{} can't be started: {e}", cfg.program().display()))?;
+    cmd.spawn()
+}
+
+impl Proc {
+    pub(crate) fn new(child: Child) -> Proc {
+        Proc { pid: child.id(), child: Mutex::new(child) }
+    }
+}
+
+fn spawn(cfg: &ServerConfig, log: &Arc<Mutex<VecDeque<String>>>) -> Result<Proc, String> {
+    let mut cmd = Command::new(cfg.program());
+    cmd.args(&cfg.args).envs(&cfg.env).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if !cfg.cwd.is_empty() {
+        cmd.current_dir(&cfg.cwd);
+    }
+    let mut child = spawn_detached(&mut cmd).map_err(|e| format!("{} can't be started: {e}", cfg.program().display()))?;
     let outputs: [Option<Box<dyn Read + Send>>; 2] =
         [child.stdout.take().map(|o| Box::new(o) as Box<dyn Read + Send>), child.stderr.take().map(|o| Box::new(o) as Box<dyn Read + Send>)];
     for out in outputs.into_iter().flatten() {

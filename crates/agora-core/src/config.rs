@@ -71,6 +71,11 @@ pub struct Config {
     pub project_folders: std::collections::BTreeMap<String, String>,
     /// Where Ollama listens (empty: `http://127.0.0.1:11434`).
     pub ollama_url: String,
+    /// Start Ollama (`ollama serve`) when it doesn't answer at `ollama_url`; only an Ollama the
+    /// app started is stopped by it.
+    pub ollama_autostart: On,
+    /// The `ollama` program (empty: on PATH or where its installer puts it).
+    pub ollama_path: String,
     /// The Ollama models shared with the other people of the server, by name.
     pub shared_models: Vec<String>,
     /// Don't look for a new version of the app when it starts.
@@ -79,6 +84,17 @@ pub struct Config {
     pub gpu_budget_gb: f64,
     /// Model servers the app starts when their model is asked for, and stops when idle.
     pub local_servers: Vec<crate::local_servers::ServerConfig>,
+}
+
+/// A setting that is on unless `config.toml` turns it off.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct On(pub bool);
+
+impl Default for On {
+    fn default() -> Self {
+        On(true)
+    }
 }
 
 impl Config {
@@ -104,6 +120,8 @@ impl Config {
         crate::ollama::Sharing {
             url: self.ollama_url.clone(),
             models: self.shared_models.clone(),
+            autostart: self.ollama_autostart.0,
+            ollama_path: self.ollama_path.trim().to_string(),
             gpu_budget_gb: self.gpu_budget_gb,
             servers: self.local_servers.clone(),
         }
@@ -188,6 +206,16 @@ fn write_private(path: &Path, content: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ollama_autostart_is_on_unless_turned_off() {
+        let c: Config = toml::from_str("ollama_url = \"\"").unwrap();
+        assert!(c.ollama_autostart.0 && c.sharing().autostart);
+        let c: Config = toml::from_str("ollama_autostart = false\nollama_path = \" /opt/ollama \"").unwrap();
+        assert!(!c.sharing().autostart);
+        assert_eq!(c.sharing().ollama_path, "/opt/ollama");
+        assert!(toml::to_string(&Config::default()).unwrap().contains("ollama_autostart = true"));
+    }
 
     #[test]
     fn servers() {

@@ -197,6 +197,32 @@ chooses (`agora-agent share` alone: none), `agora-agent serve` offers them. The 
 `ollama_url` (when Ollama isn't at `http://127.0.0.1:11434`) and `shared_models` in
 `config.toml`.
 
+#### Starting Ollama
+
+When models are shared (or the settings list Ollama's models) and nothing answers at
+`ollama_url`, the app runs `ollama serve` itself, much as it starts local model servers:
+
+- `ollama_autostart = true` (the default) turns this on; `false` leaves starting Ollama to you.
+  *Settings* has a checkbox for it, and an Ollama row with its state (not installed, stopped,
+  starting, running — started by the app or elsewhere), Start, Stop and Log.
+- `ollama_path` names the `ollama` program. Empty, it is looked for on `PATH`, then in
+  `%LOCALAPPDATA%\Programs\Ollama\ollama.exe` (Windows),
+  `/Applications/Ollama.app/Contents/Resources/ollama` (macOS) or `/usr/local/bin/ollama` and
+  `/usr/bin/ollama` (Linux). Not found, the settings say "Ollama isn't installed" — as
+  information while no Ollama models are shared; local servers are not affected.
+- It listens where `ollama_url` says (`OLLAMA_HOST` is set from it); an `ollama_url` of another
+  computer is never started. It runs in a process group of its own, without a console window
+  on Windows, and has 30 seconds to answer `/api/tags`.
+- **The app stops only an Ollama it started** — politely, and after 15 seconds by ending its
+  process tree — when the app, `agora-agent serve` (Ctrl+C included) or `agora-agent models`
+  ends. An Ollama that already answered (the tray app, a service, one in a terminal) is used
+  as it runs and never stopped.
+- One the app started that ends by itself is started once more by the check of the next
+  minute. Ending again within 5 minutes, it is given up: its models leave the list and the
+  settings show why, until Start is pressed.
+- Its output goes to `ollama.log` in the `logs` folder of the app's data folder (see
+  [Settings and files](#settings-and-files)); errors quote its last lines.
+
 ### Local model servers
 
 Servers that speak OpenAI's API for chat, speech, images or video (llama-server, a Python

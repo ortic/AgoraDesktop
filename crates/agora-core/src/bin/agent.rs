@@ -25,6 +25,7 @@ const USAGE: &str = "agora-agent: Agora Desktop without a window
   agora-agent models                  the models of the Ollama on this computer, and which are shared
   agora-agent share [<model> …]       share these Ollama models with the people of the server
                                       (no model: share none); they answer while `serve` or the app runs
+  agora-agent update [--check]        install the newest version of Agora Desktop (--check: only tell)
 
 Options:
   --workspace <folder>   the project folder for code tools (default: none)
@@ -181,6 +182,34 @@ fn run(args: &[String]) -> Result<(), String> {
                 0 => println!("No models are shared."),
                 n => println!("{n} shared while `agora-agent serve` or the app is connected, if your organization allows it (agora-agent status)."),
             }
+            Ok(())
+        }
+        "update" => {
+            agora_core::update::clean_up();
+            let check_only = match args.get(1).map(String::as_str) {
+                None => false,
+                Some("--check") => true,
+                Some(other) => return Err(format!("unknown option {other}")),
+            };
+            let Some(release) = agora_core::update::check().map_err(|e| e.to_string())? else {
+                println!("Agora Desktop {} is the newest version.", agora_core::APP_VERSION);
+                return Ok(());
+            };
+            println!("Agora Desktop {} is available (this is {}): {}", release.version, agora_core::APP_VERSION, release.page);
+            if check_only {
+                return Ok(());
+            }
+            let mut shown = 0;
+            agora_core::update::install(&release, |done, size| {
+                let pct = (done * 100).checked_div(size).unwrap_or(0);
+                if pct >= shown + 10 {
+                    shown = pct;
+                    eprint!("\rdownloading… {pct}%");
+                }
+            })
+            .map_err(|e| format!("{e:#}"))?;
+            eprintln!();
+            println!("Updated to {}. It runs from the next start (a running app or `serve` keeps the old version until then).", release.version);
             Ok(())
         }
         "undo" => {

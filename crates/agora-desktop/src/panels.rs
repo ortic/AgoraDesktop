@@ -761,7 +761,7 @@ impl App {
                     });
                 });
                 ui.add_space(4.0);
-                ui.label(RichText::new(format!("Agora Desktop {}", env!("CARGO_PKG_VERSION"))).small().weak());
+                self.update_row(ui, &mut changed);
             });
             if changed {
                 self.apply_settings();
@@ -772,6 +772,58 @@ impl App {
                 self.s.settings_open = false;
                 self.apply_settings();
             }
+        }
+    }
+}
+
+impl App {
+    /// The version of the app in the settings, and updating it.
+    fn update_row(&mut self, ui: &mut Ui, changed: &mut bool) {
+        use crate::app::UpdateState;
+        let (mut check, mut install, mut restart) = (false, false, false);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(format!("Agora Desktop {}", env!("CARGO_PKG_VERSION"))).small().weak());
+            match &self.s.update {
+                UpdateState::Unknown => check = ui.small_button("Check for updates").clicked(),
+                UpdateState::Checking => {
+                    ui.spinner();
+                    ui.weak("Looking for updates…");
+                }
+                UpdateState::Latest => {
+                    ui.weak("— the newest version");
+                    check = ui.small_button("Check again").clicked();
+                }
+                UpdateState::Available(r) => {
+                    if r.zip.is_some() {
+                        install = ui.button(format!("Update to {}", r.version)).on_hover_text("Downloads it and puts it in place of this version").clicked();
+                    } else {
+                        ui.label(format!("{} is available", r.version));
+                    }
+                    ui.hyperlink_to("What's new", &r.page);
+                }
+                UpdateState::Downloading(done, size) => {
+                    let part = if *size > 0 { *done as f32 / *size as f32 } else { 0.0 };
+                    ui.add(egui::ProgressBar::new(part).desired_width(160.0).show_percentage().text("Downloading"));
+                }
+                UpdateState::Installed(version, _) => {
+                    ui.weak(format!("— {version} is installed"));
+                    restart = ui.button("Restart now").on_hover_text("Closes the app and starts the new version").clicked();
+                }
+                UpdateState::Failed(e) => {
+                    ui.colored_label(ui.visuals().error_fg_color, e);
+                    check = ui.small_button("Try again").clicked();
+                }
+            }
+        });
+        *changed |= ui.checkbox(&mut self.s.update_check, "Look for a new version when the app starts").changed();
+        if check {
+            self.check_update(true);
+        }
+        if install {
+            self.install_update();
+        }
+        if restart {
+            self.restart_after_update();
         }
     }
 }

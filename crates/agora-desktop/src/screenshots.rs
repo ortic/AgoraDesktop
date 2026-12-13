@@ -238,6 +238,13 @@ fn settings() {
     ]));
     s.shared_models = vec!["llama3.3:70b".into(), "qwen3:8b".into()];
     s.serving = 1;
+    s.update_check = true;
+    s.update = crate::app::UpdateState::Available(agora_core::update::Release {
+        version: "0.2.0".into(),
+        page: "https://github.com/ortic/AgoraDesktop/releases/tag/v0.2.0".into(),
+        notes: String::new(),
+        zip: Some(agora_core::update::Asset { name: "AgoraDesktop-v0.2.0-windows-x64.zip".into(), url: String::new(), size: 13_000_000, checksum_url: None }),
+    });
     let mut h = harness(s, false);
     save(&mut h, "settings");
 }

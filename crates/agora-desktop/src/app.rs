@@ -16,6 +16,7 @@ use agora_core::ollama::LocalModel;
 use agora_core::protocol::{Call, Policy, Wanted, WorkspaceInfo};
 use agora_core::tools::checkpoints::Changed;
 use agora_core::tools::{ApprovalRequest, Approver, ConnectorState, Decision, Host, HostEvent};
+use agora_core::update::{self, Release};
 use serde_json::Value;
 
 use crate::{markdown, theme};
@@ -55,6 +56,13 @@ pub enum Event {
     /// `running`, `stopped` or `removed`
     Container(Result<&'static str, String>),
     Notice(String),
+    /// What the look for a new version found; `true`: asked for in the settings (otherwise
+    /// at the start, where only a new version is worth telling).
+    UpdateChecked(bool, Result<Option<Release>, String>),
+    /// Bytes of the new version downloaded so far, and its size.
+    UpdateProgress(u64, u64),
+    /// The new version is in place (its version and the folder of its programs), or why not.
+    UpdateInstalled(Result<(String, PathBuf), String>),
     /// The answers of a chat whose file changes can be undone.
     Changed(String, Vec<Changed>),
     /// Files chosen to go with the next message (or why one can't).
@@ -121,9 +129,28 @@ pub enum Container {
     Failed(String),
 }
 
+/// Where updating the app itself stands.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum UpdateState {
+    #[default]
+    Unknown,
+    Checking,
+    /// this is the newest version
+    Latest,
+    Available(Release),
+    /// bytes so far, size
+    Downloading(u64, u64),
+    /// installed into this folder: it runs from the next start
+    Installed(String, PathBuf),
+    Failed(String),
+}
+
 /// Everything the window draws.
 #[derive(Default)]
 pub struct State {
+    /// a new version of the app, and look for one at the start
+    pub update: UpdateState,
+    pub update_check: bool,
     pub screen: Screen,
     pub signin: SignIn,
     pub server: String,
@@ -253,6 +280,10 @@ impl App {
         {
             app.connect(Client::new(&app.cfg.server, Some(token)));
         }
+        update::clean_up();
+        if !app.cfg.no_update_check {
+            app.check_update(false);
+        }
         app
     }
 
@@ -287,6 +318,7 @@ impl App {
         let s = State {
             ollama_url: cfg.ollama_url.clone(),
             shared_models: cfg.shared_models.clone(),
+            update_check: !cfg.no_update_check,
             wsl: cfg.wsl,
             wsl_distro: cfg.wsl_distro.clone(),
             wsl_connectors: cfg.wsl_connectors,
@@ -327,6 +359,7 @@ impl App {
         self.cfg.wsl_connectors = self.s.wsl_connectors;
         self.cfg.ollama_url = self.s.ollama_url.trim().to_string();
         self.cfg.shared_models = self.s.shared_models.clone();
+        self.cfg.no_update_check = !self.s.update_check;
         if let Some(paths) = &self.paths
             && let Err(e) = self.cfg.save(paths)
         {
@@ -847,6 +880,48 @@ impl App {
         self.spawn(move || Event::OllamaModels(agora_core::ollama::list(&url)));
     }
 
+    // ---- updating the app ----
+
+    /// Looks for a new version on GitHub; `asked`: from the settings.
+    pub fn check_update(&mut self, asked: bool) {
+        if asked {
+            self.s.update = UpdateState::Checking;
+        }
+        self.spawn(move || Event::UpdateChecked(asked, update::check().map_err(|e| format!("{e:#}"))));
+    }
+
+    /// Downloads the new version and puts it in place of this one.
+    pub fn install_update(&mut self) {
+        let UpdateState::Available(release) = self.s.update.clone() else { return };
+        self.s.update = UpdateState::Downloading(0, release.zip.as_ref().map_or(0, |z| z.size));
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        let send = move |e| {
+            let _ = tx.send(e);
+            ctx.request_repaint();
+        };
+        std::thread::spawn(move || {
+            let mut last = 0;
+            let result = update::install(&release, |done, size| {
+                // a repaint per percent is plenty
+                let pct = (done * 100).checked_div(size);
+                if pct != Some(last) {
+                    last = pct.unwrap_or(0);
+                    send(Event::UpdateProgress(done, size));
+                }
+            });
+            send(Event::UpdateInstalled(result.map(|dir| (release.version.clone(), dir)).map_err(|e| format!("{e:#}"))));
+        });
+    }
+
+    /// Starts the new version and closes this one.
+    pub fn restart_after_update(&mut self) {
+        let UpdateState::Installed(_, dir) = &self.s.update else { return };
+        match update::restart(dir, "agora-desktop") {
+            Ok(()) => self.ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Err(e) => self.s.notice = Some(format!("{e:#}")),
+        }
+    }
+
     // ---- events ----
 
     fn pump(&mut self) {
@@ -1021,6 +1096,34 @@ impl App {
             }
             Event::Container(Err(e)) => self.s.container = Container::Failed(e),
             Event::Notice(text) => self.s.notice = Some(text),
+            Event::UpdateChecked(asked, result) => {
+                // a download already going on stays as it is
+                if matches!(self.s.update, UpdateState::Downloading(..) | UpdateState::Installed(..)) {
+                    return;
+                }
+                match result {
+                    Ok(Some(release)) => {
+                        if !asked {
+                            self.s.notice = Some(format!("Agora Desktop {} is available: install it in the settings.", release.version));
+                        }
+                        self.s.update = UpdateState::Available(release);
+                    }
+                    Ok(None) => self.s.update = UpdateState::Latest,
+                    Err(e) if asked => self.s.update = UpdateState::Failed(e),
+                    Err(e) => tracing::info!("no update check: {e}"),
+                }
+            }
+            Event::UpdateProgress(done, size) => {
+                if let UpdateState::Downloading(..) = self.s.update {
+                    self.s.update = UpdateState::Downloading(done, size);
+                }
+            }
+            Event::UpdateInstalled(result) => {
+                self.s.update = match result {
+                    Ok((version, dir)) => UpdateState::Installed(version, dir),
+                    Err(e) => UpdateState::Failed(e),
+                };
+            }
             Event::Changed(chat, changed) => {
                 if self.s.chat.id.as_deref() == Some(&chat) {
                     self.s.changed = changed;

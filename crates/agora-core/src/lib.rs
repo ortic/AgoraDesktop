@@ -9,6 +9,7 @@ pub mod config;
 pub mod ollama;
 pub mod protocol;
 pub mod tools;
+pub mod update;
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 

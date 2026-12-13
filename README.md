@@ -101,7 +101,15 @@ single sign-on works), and the app receives a token for this device. Devices are
 
 ## Install
 
-Packages aren't built yet. From source (Rust 1.95+):
+Windows (x64 and ARM64): a zip per [release](https://github.com/ortic/AgoraDesktop/releases); unzip
+anywhere and start `agora-desktop.exe`. The app updates itself: it looks for a new release when it
+starts (*Settings → Look for a new version when the app starts*), and *Update to …* in the
+settings downloads the zip, checks it against its `.sha256`, puts the new programs in place of the
+running ones (the old ones are renamed to `*.old` and removed with the next start) and restarts.
+`agora-agent update` does the same without a window (`--check` only tells). A release is a tag
+`v<version>` matching `version` in `Cargo.toml` (the release workflow refuses anything else).
+
+Other systems: from source (Rust 1.95+):
 
 ```bash
 cargo run --profile fast -p agora-desktop      # the app

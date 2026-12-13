@@ -73,6 +73,8 @@ pub struct Config {
     pub ollama_url: String,
     /// The Ollama models shared with the other people of the server, by name.
     pub shared_models: Vec<String>,
+    /// Don't look for a new version of the app when it starts.
+    pub no_update_check: bool,
 }
 
 impl Config {

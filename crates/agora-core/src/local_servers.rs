@@ -1117,7 +1117,7 @@ shared = true
         std::fs::write(
             &script,
             r#"
-import http.server, sys, time
+import http.server, socketserver, sys, time
 time.sleep(float(sys.argv[2]))
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -1129,7 +1129,9 @@ class H(http.server.BaseHTTPRequestHandler):
         self.wfile.write(b"ID3" + auth.encode() + b"|" + body)
     def log_message(self, *a): print("request", self.path, flush=True)
 print("loading", flush=True)
-http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+# not http.server.HTTPServer: its bind looks up the host's name, which can hang for long on macOS
+socketserver.TCPServer.allow_reuse_address = True
+socketserver.TCPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 "#,
         )
         .unwrap();

@@ -747,154 +747,163 @@ impl App {
                 ui.set_width(460.0);
                 ui.label(RichText::new("Settings").heading());
                 ui.add_space(6.0);
-                let me = self.s.me.as_ref().and_then(|m| m.user.clone()).unwrap_or_default();
-                ui.label(format!("{} {}", me.name, me.email.map(|e| format!("({e})")).unwrap_or_default()));
-                ui.horizontal(|ui| {
-                    ui.weak(&self.s.server);
-                    if ui.link("Open in the browser").clicked() {
-                        self.open_in_browser("/");
-                    }
-                });
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    ui.label("Appearance");
-                    for (value, label) in [("", "System"), ("light", "Light"), ("dark", "Dark")] {
-                        changed |= ui.selectable_value(&mut self.s.theme, value.to_string(), label).changed();
-                    }
-                });
-                ui.add_space(6.0);
-                ui.label("Browser for automation");
-                changed |= ui
-                    .add(
-                        egui::TextEdit::singleline(&mut self.s.browser_path)
-                            .hint_text("Chrome, Edge or Chromium, whichever is installed")
-                            .desired_width(f32::INFINITY),
-                    )
-                    .on_hover_text("Path of the browser's program, if the app shouldn't pick one")
-                    .lost_focus();
-                changed |= ui.checkbox(&mut self.s.browser_headless, "Without a window (you won't see what the model does in it)").changed();
-                if agora_core::tools::wsl::available() {
-                    ui.add_space(6.0);
-                    ui.label("Windows Subsystem for Linux");
-                    changed |= ui
-                        .checkbox(&mut self.s.wsl, "Run dev containers inside WSL")
-                        .on_hover_text(
-                            "Uses the Docker installed in your WSL distribution instead of one on Windows, so Docker Desktop isn't needed. \
-                             Project folders can be on Windows drives or inside WSL (\\\\wsl.localhost\\…); inside WSL is much faster.",
-                        )
-                        .changed();
-                    if self.s.wsl {
-                        ui.indent("wsl", |ui| {
-                            match &self.s.wsl_distros {
-                                Some(Ok(list)) => {
-                                    let shown = if self.s.wsl_distro.is_empty() { format!("WSL's default ({})", list[0]) } else { self.s.wsl_distro.clone() };
-                                    ui.horizontal(|ui| {
-                                        ui.label("Distribution");
-                                        egui::ComboBox::from_id_salt("wsl-distro").selected_text(shown).show_ui(ui, |ui| {
-                                            changed |=
-                                                ui.selectable_value(&mut self.s.wsl_distro, String::new(), format!("WSL's default ({})", list[0])).changed();
-                                            for d in list {
-                                                changed |= ui.selectable_value(&mut self.s.wsl_distro, d.clone(), d).changed();
-                                            }
-                                        });
-                                    });
-                                }
-                                Some(Err(e)) => {
-                                    ui.colored_label(ui.visuals().error_fg_color, e);
-                                }
-                                None => {
-                                    ui.weak("Looking for distributions…");
-                                }
-                            }
-                            changed |= ui
-                                .checkbox(&mut self.s.wsl_connectors, "Start local connectors inside WSL too")
-                                .on_hover_text("Their commands (npx, uvx, …) must be installed in the distribution. The browser always runs on Windows.")
-                                .changed();
-                        });
-                    }
-                }
-                if self.s.policy.share_models {
-                    ui.add_space(6.0);
-                    ui.label("Share models of Ollama on this computer");
-                    ui.label(
-                        RichText::new(
-                            "Everyone on your Agora server can choose the models you tick. They answer while this app is connected; \
-                             what people send them is processed on this computer.",
-                        )
-                        .small()
-                        .weak(),
-                    );
+                // the title and the buttons stay; what is between scrolls in a small window
+                let max_height = (ctx.content_rect().height() - 220.0).max(120.0);
+                // a bar that shows there is more (the floating one appears only under the mouse)
+                ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+                ui.spacing_mut().scroll.bar_width = 8.0;
+                egui::ScrollArea::vertical().id_salt("settings-scroll").max_height(max_height).show(ui, |ui| {
+                    let me = self.s.me.as_ref().and_then(|m| m.user.clone()).unwrap_or_default();
+                    ui.label(format!("{} {}", me.name, me.email.map(|e| format!("({e})")).unwrap_or_default()));
                     ui.horizontal(|ui| {
-                        let look = ui.button("Look again").on_hover_text("Asks Ollama for its models again");
-                        let edited = ui
-                            .add(egui::TextEdit::singleline(&mut self.s.ollama_url).hint_text(agora_core::ollama::DEFAULT_URL).desired_width(f32::INFINITY))
-                            .on_hover_text("Where Ollama listens, if not at the usual place")
-                            .lost_focus();
-                        if look.clicked() || (edited && self.s.ollama_url != self.s.ollama_asked) {
-                            changed |= edited;
-                            self.load_ollama_models();
+                        ui.weak(&self.s.server);
+                        if ui.link("Open in the browser").clicked() {
+                            self.open_in_browser("/");
                         }
                     });
-                    match &self.s.ollama_models {
-                        Some(Ok(list)) if list.is_empty() => {
-                            ui.weak("Ollama has no models yet: ollama pull <model>");
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Appearance");
+                        for (value, label) in [("", "System"), ("light", "Light"), ("dark", "Dark")] {
+                            changed |= ui.selectable_value(&mut self.s.theme, value.to_string(), label).changed();
                         }
-                        Some(Ok(list)) => {
-                            egui::ScrollArea::vertical().id_salt("ollama-models").max_height(150.0).show(ui, |ui| {
-                                for m in list {
-                                    let mut on = self.s.shared_models.contains(&m.model);
-                                    let full = self.s.shared_models.len() >= agora_core::ollama::MAX_SHARED;
-                                    let about = [
-                                        Some(agora_core::ollama::size_text(m.size)),
-                                        m.vision.then(|| "reads images".to_string()),
-                                        (!m.tools).then(|| "no tools".to_string()),
-                                    ]
-                                    .into_iter()
-                                    .flatten()
-                                    .collect::<Vec<_>>()
-                                    .join(", ");
-                                    ui.horizontal(|ui| {
-                                        if ui.add_enabled(on || !full, egui::Checkbox::new(&mut on, &m.model)).changed() {
-                                            self.s.shared_models.retain(|n| n != &m.model);
-                                            if on {
-                                                self.s.shared_models.push(m.model.clone());
-                                            }
-                                            changed = true;
-                                        }
-                                        ui.weak(about);
-                                    });
+                    });
+                    ui.add_space(6.0);
+                    ui.label("Browser for automation");
+                    changed |= ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.s.browser_path)
+                                .hint_text("Chrome, Edge or Chromium, whichever is installed")
+                                .desired_width(f32::INFINITY),
+                        )
+                        .on_hover_text("Path of the browser's program, if the app shouldn't pick one")
+                        .lost_focus();
+                    changed |= ui.checkbox(&mut self.s.browser_headless, "Without a window (you won't see what the model does in it)").changed();
+                    if agora_core::tools::wsl::available() {
+                        ui.add_space(6.0);
+                        ui.label("Windows Subsystem for Linux");
+                        changed |= ui
+                            .checkbox(&mut self.s.wsl, "Run dev containers inside WSL")
+                            .on_hover_text(
+                                "Uses the Docker installed in your WSL distribution instead of one on Windows, so Docker Desktop isn't needed. \
+                             Project folders can be on Windows drives or inside WSL (\\\\wsl.localhost\\…); inside WSL is much faster.",
+                            )
+                            .changed();
+                        if self.s.wsl {
+                            ui.indent("wsl", |ui| {
+                                match &self.s.wsl_distros {
+                                    Some(Ok(list)) => {
+                                        let shown =
+                                            if self.s.wsl_distro.is_empty() { format!("WSL's default ({})", list[0]) } else { self.s.wsl_distro.clone() };
+                                        ui.horizontal(|ui| {
+                                            ui.label("Distribution");
+                                            egui::ComboBox::from_id_salt("wsl-distro").selected_text(shown).show_ui(ui, |ui| {
+                                                changed |= ui
+                                                    .selectable_value(&mut self.s.wsl_distro, String::new(), format!("WSL's default ({})", list[0]))
+                                                    .changed();
+                                                for d in list {
+                                                    changed |= ui.selectable_value(&mut self.s.wsl_distro, d.clone(), d).changed();
+                                                }
+                                            });
+                                        });
+                                    }
+                                    Some(Err(e)) => {
+                                        ui.colored_label(ui.visuals().error_fg_color, e);
+                                    }
+                                    None => {
+                                        ui.weak("Looking for distributions…");
+                                    }
                                 }
+                                changed |= ui
+                                    .checkbox(&mut self.s.wsl_connectors, "Start local connectors inside WSL too")
+                                    .on_hover_text("Their commands (npx, uvx, …) must be installed in the distribution. The browser always runs on Windows.")
+                                    .changed();
                             });
-                            // chosen once, removed from Ollama since: still listed, so it can be unticked
-                            let gone: Vec<String> = self.s.shared_models.iter().filter(|n| !list.iter().any(|m| &m.model == *n)).cloned().collect();
-                            for name in gone {
-                                let mut on = true;
-                                if ui.checkbox(&mut on, format!("{name} (not in Ollama any more)")).changed() {
-                                    self.s.shared_models.retain(|n| n != &name);
-                                    changed = true;
-                                }
-                            }
-                            if self.s.serving > 0 {
-                                ui.weak(format!(
-                                    "Answering {} right now",
-                                    if self.s.serving == 1 { "one request".to_string() } else { format!("{} requests", self.s.serving) }
-                                ));
-                            }
-                        }
-                        Some(Err(e)) => {
-                            ui.colored_label(ui.visuals().error_fg_color, e);
-                            if !self.s.shared_models.is_empty() {
-                                ui.weak(format!("Shared once it runs: {}", self.s.shared_models.join(", ")));
-                            }
-                        }
-                        None => {
-                            ui.weak("Asking Ollama…");
                         }
                     }
-                }
-                if !self.s.local_servers.is_empty() {
-                    changed |= self.local_servers_ui(ui);
-                }
+                    if self.s.policy.share_models {
+                        ui.add_space(6.0);
+                        ui.label("Share models of Ollama on this computer");
+                        ui.label(
+                            RichText::new(
+                                "Everyone on your Agora server can choose the models you tick. They answer while this app is connected; \
+                             what people send them is processed on this computer.",
+                            )
+                            .small()
+                            .weak(),
+                        );
+                        ui.horizontal(|ui| {
+                            let look = ui.button("Look again").on_hover_text("Asks Ollama for its models again");
+                            let edited = ui
+                                .add(egui::TextEdit::singleline(&mut self.s.ollama_url).hint_text(agora_core::ollama::DEFAULT_URL).desired_width(f32::INFINITY))
+                                .on_hover_text("Where Ollama listens, if not at the usual place")
+                                .lost_focus();
+                            if look.clicked() || (edited && self.s.ollama_url != self.s.ollama_asked) {
+                                changed |= edited;
+                                self.load_ollama_models();
+                            }
+                        });
+                        match &self.s.ollama_models {
+                            Some(Ok(list)) if list.is_empty() => {
+                                ui.weak("Ollama has no models yet: ollama pull <model>");
+                            }
+                            Some(Ok(list)) => {
+                                egui::ScrollArea::vertical().id_salt("ollama-models").max_height(150.0).show(ui, |ui| {
+                                    for m in list {
+                                        let mut on = self.s.shared_models.contains(&m.model);
+                                        let full = self.s.shared_models.len() >= agora_core::ollama::MAX_SHARED;
+                                        let about = [
+                                            Some(agora_core::ollama::size_text(m.size)),
+                                            m.vision.then(|| "reads images".to_string()),
+                                            (!m.tools).then(|| "no tools".to_string()),
+                                        ]
+                                        .into_iter()
+                                        .flatten()
+                                        .collect::<Vec<_>>()
+                                        .join(", ");
+                                        ui.horizontal(|ui| {
+                                            if ui.add_enabled(on || !full, egui::Checkbox::new(&mut on, &m.model)).changed() {
+                                                self.s.shared_models.retain(|n| n != &m.model);
+                                                if on {
+                                                    self.s.shared_models.push(m.model.clone());
+                                                }
+                                                changed = true;
+                                            }
+                                            ui.weak(about);
+                                        });
+                                    }
+                                });
+                                // chosen once, removed from Ollama since: still listed, so it can be unticked
+                                let gone: Vec<String> = self.s.shared_models.iter().filter(|n| !list.iter().any(|m| &m.model == *n)).cloned().collect();
+                                for name in gone {
+                                    let mut on = true;
+                                    if ui.checkbox(&mut on, format!("{name} (not in Ollama any more)")).changed() {
+                                        self.s.shared_models.retain(|n| n != &name);
+                                        changed = true;
+                                    }
+                                }
+                                if self.s.serving > 0 {
+                                    ui.weak(format!(
+                                        "Answering {} right now",
+                                        if self.s.serving == 1 { "one request".to_string() } else { format!("{} requests", self.s.serving) }
+                                    ));
+                                }
+                            }
+                            Some(Err(e)) => {
+                                ui.colored_label(ui.visuals().error_fg_color, e);
+                                if !self.s.shared_models.is_empty() {
+                                    ui.weak(format!("Shared once it runs: {}", self.s.shared_models.join(", ")));
+                                }
+                            }
+                            None => {
+                                ui.weak("Asking Ollama…");
+                            }
+                        }
+                    }
+                    if !self.s.local_servers.is_empty() {
+                        changed |= self.local_servers_ui(ui);
+                    }
+                });
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     if ui.button("Close").clicked() {

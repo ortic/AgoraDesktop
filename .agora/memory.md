@@ -33,3 +33,6 @@
   `desktop-local-servers` (merged into master 2026-12-13, cc64593). E2E:
   /home/agora/shared-models-test/local-servers-e2e.sh. Open: tray icon, add/edit form, "starting…" in the chat.
   Rust's empty float `sum()` is -0.0 (shows "-0 GB"): fold from 0.0.
+- macOS CI pitfalls: Python's `http.server.HTTPServer` hangs in its bind (getfqdn) — test stand-ins use
+  `socketserver.TCPServer`; ports from `bind(:0)` can repeat unless the listeners are held together. macOS jobs
+  sometimes wait 15 min for a runner and get cancelled: `gh run rerun <id> --failed`.

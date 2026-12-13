@@ -40,3 +40,6 @@
   `host.ollama()`). Config `ollama_autostart` is the newtype `config::On` (default true; derive(Default) would give false).
   Its tests use a fake `ollama` Python script (unix only) and a lookup that sees only `ollama_path`, so a real Ollama
   of the machine is never found. `agora-agent models` with a fake on PATH is a quick manual check.
+- App icon (2026-12-13, b2be955): `crates/agora-desktop/assets/icon.{svg,png,ico}` = the web app's favicon. Window icon
+  via `with_icon` in main.rs; `build.rs` embeds the .ico + version info on Windows (winresource; cross builds use
+  mingw windres — `wrestool -l` on the .exe shows it). Installer: `SetupIconFile`. Change all three from the SVG.

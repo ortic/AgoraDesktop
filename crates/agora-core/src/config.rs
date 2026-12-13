@@ -69,6 +69,10 @@ pub struct Config {
     pub project: String,
     /// The folder on this computer that goes with a project: project id → path.
     pub project_folders: std::collections::BTreeMap<String, String>,
+    /// Where Ollama listens (empty: `http://127.0.0.1:11434`).
+    pub ollama_url: String,
+    /// The Ollama models shared with the other people of the server, by name.
+    pub shared_models: Vec<String>,
 }
 
 impl Config {
@@ -87,6 +91,11 @@ impl Config {
     /// The WSL setting as the tools take it.
     pub fn wsl(&self) -> Option<crate::tools::wsl::Wsl> {
         (self.wsl && crate::tools::wsl::available()).then(|| crate::tools::wsl::Wsl { distro: self.wsl_distro.clone(), connectors: self.wsl_connectors })
+    }
+
+    /// What this computer shares of its Ollama.
+    pub fn sharing(&self) -> crate::ollama::Sharing {
+        crate::ollama::Sharing { url: self.ollama_url.clone(), models: self.shared_models.clone() }
     }
 
     pub fn signed_in(&self) -> bool {

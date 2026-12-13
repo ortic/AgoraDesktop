@@ -13,6 +13,7 @@ use tungstenite::client::IntoClientRequest;
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Message, WebSocket};
 
+use crate::ollama::LocalModel;
 use crate::protocol::{Call, Policy, ToolInfo};
 use crate::tools::{CallCtx, Host};
 
@@ -32,13 +33,39 @@ pub enum BridgeEvent {
         id: String,
         status: String,
     },
+    /// A shared model of this computer started (`true`) or finished answering someone.
+    Serving {
+        model: String,
+        started: bool,
+    },
 }
 
 /// A handle to the running bridge.
 pub struct Bridge {
     stop: Arc<AtomicBool>,
     out: mpsc::Sender<Value>,
+    host: Arc<Host>,
+    announced: Announced,
     thread: Option<std::thread::JoinHandle<()>>,
+}
+
+/// The shared models the server was told last on this connection (`None`: nothing yet).
+type Announced = Arc<Mutex<Option<Vec<LocalModel>>>>;
+
+/// How often the app looks whether Ollama has (or lost) the shared models.
+const MODELS_CHECK: Duration = Duration::from_secs(60);
+
+/// Looks up the shared models and tells the server, when they changed (or `always`).
+fn announce(host: &Arc<Host>, out: &mpsc::Sender<Value>, announced: &Announced, always: bool) {
+    let (host, out, announced) = (host.clone(), out.clone(), announced.clone());
+    std::thread::spawn(move || {
+        let models = host.shared_models();
+        let mut last = announced.lock().expect("announced");
+        if always || last.as_ref() != Some(&models) {
+            let _ = out.send(crate::ollama::models_message(&models));
+            *last = Some(models);
+        }
+    });
 }
 
 impl Bridge {
@@ -46,19 +73,26 @@ impl Bridge {
     pub fn start(ws_url: String, token: String, host: Arc<Host>, events: impl Fn(BridgeEvent) + Send + Sync + 'static) -> Bridge {
         let stop = Arc::new(AtomicBool::new(false));
         let (out, rx) = mpsc::channel::<Value>();
+        let announced: Announced = Default::default();
         let thread = {
-            let (stop, out) = (stop.clone(), out.clone());
+            let (stop, out, host, announced) = (stop.clone(), out.clone(), host.clone(), announced.clone());
             std::thread::Builder::new()
                 .name("agora-bridge".into())
-                .spawn(move || run(&ws_url, &token, host, Arc::new(events), stop, out, rx))
+                .spawn(move || run(&ws_url, &token, host, Arc::new(events), stop, out, rx, announced))
                 .expect("bridge thread")
         };
-        Bridge { stop, out, thread: Some(thread) }
+        Bridge { stop, out, host, announced, thread: Some(thread) }
     }
 
     /// Tells the server the connectors' tools again (after one was restarted).
     pub fn send_tools(&self, tools: &[(String, Vec<ToolInfo>)]) {
         let _ = self.out.send(tools_message(tools));
+    }
+
+    /// Tells the server which Ollama models this computer shares now (after the person
+    /// changed the choice). Asking Ollama happens on a thread of its own.
+    pub fn announce_models(&self) {
+        announce(&self.host, &self.out, &self.announced, true);
     }
 
     pub fn stop(&mut self) {
@@ -99,6 +133,7 @@ enum End {
     SignedOut(String),
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run(
     url: &str,
     token: &str,
@@ -107,12 +142,13 @@ fn run(
     stop: Arc<AtomicBool>,
     out: mpsc::Sender<Value>,
     rx: mpsc::Receiver<Value>,
+    announced: Announced,
 ) {
     let mut wait = Duration::from_secs(1);
     while !stop.load(Ordering::SeqCst) {
         events(BridgeEvent::Connecting);
         let started = Instant::now();
-        match session(url, token, &host, &events, &stop, &out, &rx) {
+        match session(url, token, &host, &events, &stop, &out, &rx, &announced) {
             End::Stopped => break,
             End::SignedOut(reason) => {
                 events(BridgeEvent::SignedOut(reason));
@@ -132,6 +168,7 @@ fn run(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn session(
     url: &str,
     token: &str,
@@ -140,6 +177,7 @@ fn session(
     stop: &AtomicBool,
     out: &mpsc::Sender<Value>,
     rx: &mpsc::Receiver<Value>,
+    announced: &Announced,
 ) -> End {
     let mut request = match url.into_client_request() {
         Ok(r) => r,
@@ -159,12 +197,22 @@ fn session(
     events(BridgeEvent::Connected);
     // anything queued for an earlier connection is stale
     while rx.try_recv().is_ok() {}
+    // the server forgets what a computer shares when its connection ends
+    *announced.lock().expect("announced") = None;
+    let mut models_checked = Instant::now();
     let cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>> = Arc::new(Mutex::new(HashMap::new()));
     let mut last_heard = Instant::now();
     let end = loop {
         if stop.load(Ordering::SeqCst) {
             let _ = ws.close(None);
             break End::Stopped;
+        }
+        // Ollama may have been started or stopped, or a model pulled or removed, since
+        if models_checked.elapsed() > MODELS_CHECK {
+            models_checked = Instant::now();
+            if host.policy().share_models && !host.sharing().models.is_empty() {
+                announce(host, out, announced, false);
+            }
         }
         let mut failed = None;
         while let Ok(msg) = rx.try_recv() {
@@ -199,10 +247,34 @@ fn session(
                 let policy: Policy = serde_json::from_value(msg["policy"].clone()).unwrap_or_default();
                 events(BridgeEvent::Policy(policy.clone()));
                 // connectors start on a thread of their own: a slow one doesn't hold up calls
-                let (host, out) = (host.clone(), out.clone());
+                let (host, out, announced) = (host.clone(), out.clone(), announced.clone());
                 std::thread::spawn(move || {
+                    let share = policy.share_models;
                     let tools = host.set_policy(policy);
                     let _ = out.send(tools_message(&tools));
+                    // a server that doesn't know shared models has no use for the message
+                    if share || announced.lock().expect("announced").as_ref().is_some_and(|m| !m.is_empty()) {
+                        announce(&host, &out, &announced, true);
+                    }
+                });
+            }
+            // someone asks a model this computer shares
+            "llm" => {
+                let Some(id) = msg["id"].as_str().map(String::from) else { continue };
+                let cancel = Arc::new(AtomicBool::new(false));
+                cancels.lock().expect("cancels").insert(id.clone(), cancel.clone());
+                let (host, out, events, cancels) = (host.clone(), out.clone(), events.clone(), cancels.clone());
+                std::thread::spawn(move || {
+                    let model = msg["body"]["model"].as_str().unwrap_or_default().to_string();
+                    events(BridgeEvent::Serving { model: model.clone(), started: true });
+                    let send = |kind: &str, mut v: Value| {
+                        v["type"] = json!(kind);
+                        v["id"] = json!(id);
+                        let _ = out.send(v);
+                    };
+                    crate::ollama::relay(&host.sharing(), host.policy().share_models, msg["path"].as_str().unwrap_or_default(), &msg["body"], &cancel, &send);
+                    cancels.lock().expect("cancels").remove(&id);
+                    events(BridgeEvent::Serving { model, started: false });
                 });
             }
             "call" => {

@@ -228,6 +228,16 @@ fn settings() {
     s.wsl = true;
     s.wsl_connectors = true;
     s.wsl_distros = Some(Ok(vec!["Ubuntu".into(), "Debian".into()]));
+    s.policy.share_models = true;
+    let model =
+        |model: &str, size: u64, vision: bool, tools: bool| agora_core::ollama::LocalModel { model: model.into(), size, vision, tools, ..Default::default() };
+    s.ollama_models = Some(Ok(vec![
+        model("gemma3:12b", 8_100_000_000, true, false),
+        model("llama3.3:70b", 42_500_000_000, false, true),
+        model("qwen3:8b", 5_200_000_000, false, true),
+    ]));
+    s.shared_models = vec!["llama3.3:70b".into(), "qwen3:8b".into()];
+    s.serving = 1;
     let mut h = harness(s, false);
     save(&mut h, "settings");
 }

@@ -12,6 +12,7 @@ use agora_core::api::{Attachment, ChatDetail, ChatSummary, Client, LoginStart, L
 use agora_core::bridge::{Bridge, BridgeEvent};
 use agora_core::commands::{self, Command};
 use agora_core::config::{self, Config, Paths};
+use agora_core::ollama::LocalModel;
 use agora_core::protocol::{Call, Policy, Wanted, WorkspaceInfo};
 use agora_core::tools::checkpoints::Changed;
 use agora_core::tools::{ApprovalRequest, Approver, ConnectorState, Decision, Host, HostEvent};
@@ -29,6 +30,8 @@ pub enum Event {
     Chats(Result<Vec<ChatSummary>, String>),
     Projects(Result<Vec<ProjectSummary>, String>),
     WslDistros(Result<Vec<String>, String>),
+    /// The models of the Ollama on this computer, or why they can't be listed.
+    OllamaModels(Result<Vec<LocalModel>, String>),
     /// A project was made here; with it, what couldn't be added of its files.
     ProjectCreated(Result<(ProjectSummary, Vec<String>), String>),
     /// Files chosen for the project being made.
@@ -139,6 +142,15 @@ pub struct State {
     pub wsl_connectors: bool,
     /// the WSL distributions found, or why none
     pub wsl_distros: Option<Result<Vec<String>, String>>,
+    /// where Ollama listens (empty: the usual place) and which of its models are shared
+    pub ollama_url: String,
+    pub shared_models: Vec<String>,
+    /// the models Ollama has, or why none
+    pub ollama_models: Option<Result<Vec<LocalModel>, String>>,
+    /// the address those were asked from
+    pub ollama_asked: String,
+    /// requests of other people the shared models are answering right now
+    pub serving: usize,
     /// the server has projects (an older one doesn't)
     pub projects_known: bool,
     /// the project being made in the "New project" dialog
@@ -271,7 +283,10 @@ impl App {
             }))
         };
         host.set_browser(&cfg.browser_path, cfg.browser_headless);
+        host.set_sharing(cfg.sharing());
         let s = State {
+            ollama_url: cfg.ollama_url.clone(),
+            shared_models: cfg.shared_models.clone(),
             wsl: cfg.wsl,
             wsl_distro: cfg.wsl_distro.clone(),
             wsl_connectors: cfg.wsl_connectors,
@@ -310,6 +325,8 @@ impl App {
         self.cfg.wsl = self.s.wsl;
         self.cfg.wsl_distro = self.s.wsl_distro.clone();
         self.cfg.wsl_connectors = self.s.wsl_connectors;
+        self.cfg.ollama_url = self.s.ollama_url.trim().to_string();
+        self.cfg.shared_models = self.s.shared_models.clone();
         if let Some(paths) = &self.paths
             && let Err(e) = self.cfg.save(paths)
         {
@@ -796,6 +813,12 @@ impl App {
         theme::set_theme(&self.ctx, &self.s.theme);
         self.host.set_browser(&self.s.browser_path, self.s.browser_headless);
         self.save_config();
+        if self.cfg.sharing() != self.host.sharing() {
+            self.host.set_sharing(self.cfg.sharing());
+            if let Some(bridge) = &self.bridge {
+                bridge.announce_models();
+            }
+        }
         // where our tools run changed: the project's container is another one now, and the
         // connectors start again where they should
         let wsl = self.cfg.wsl();
@@ -814,6 +837,14 @@ impl App {
     /// Looks up the WSL distributions for the settings.
     pub fn load_wsl_distros(&mut self) {
         self.spawn(|| Event::WslDistros(agora_core::tools::wsl::distros()));
+    }
+
+    /// Asks Ollama for its models, for the settings.
+    pub fn load_ollama_models(&mut self) {
+        let url = self.s.ollama_url.clone();
+        self.s.ollama_models = None;
+        self.s.ollama_asked = url.clone();
+        self.spawn(move || Event::OllamaModels(agora_core::ollama::list(&url)));
     }
 
     // ---- events ----
@@ -866,6 +897,7 @@ impl App {
             Event::Chats(Ok(chats)) => self.s.chats = chats,
             Event::Chats(Err(e)) => self.s.notice = Some(e),
             Event::WslDistros(found) => self.s.wsl_distros = Some(found),
+            Event::OllamaModels(found) => self.s.ollama_models = Some(found),
             Event::ProjectCreated(Ok((made, failed))) => {
                 self.s.new_project = None;
                 if !self.s.projects.iter().any(|p| p.id == made.id) {
@@ -1026,7 +1058,11 @@ impl App {
                 }
             }
             BridgeEvent::Connected => self.s.connection = Connection::Online,
-            BridgeEvent::Disconnected(reason) => self.s.connection = Connection::Offline(reason),
+            BridgeEvent::Disconnected(reason) => {
+                self.s.connection = Connection::Offline(reason);
+                self.s.serving = 0;
+            }
+            BridgeEvent::Serving { started, .. } => self.s.serving = if started { self.s.serving + 1 } else { self.s.serving.saturating_sub(1) },
             BridgeEvent::SignedOut(reason) => self.sign_out(false, Some(reason)),
             BridgeEvent::Policy(policy) => {
                 let had_code = self.s.policy.code.is_some();

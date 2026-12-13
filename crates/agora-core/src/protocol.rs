@@ -17,6 +17,8 @@ pub struct Policy {
     pub connectors: Vec<Connector>,
     /// May work in a cloud environment on the server instead of on this computer.
     pub cloud: bool,
+    /// May share models of the Ollama on this computer with the other people of the server.
+    pub share_models: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]

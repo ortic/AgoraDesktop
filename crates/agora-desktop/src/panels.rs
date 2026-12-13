@@ -174,6 +174,9 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if icon_button(ui, Icon::Settings, "Settings").clicked() {
                     self.s.settings_open = true;
+                    if self.s.policy.share_models {
+                        self.load_ollama_models();
+                    }
                     if agora_core::tools::wsl::available() {
                         self.load_wsl_distros();
                     }
@@ -665,6 +668,85 @@ impl App {
                                 .on_hover_text("Their commands (npx, uvx, …) must be installed in the distribution. The browser always runs on Windows.")
                                 .changed();
                         });
+                    }
+                }
+                if self.s.policy.share_models {
+                    ui.add_space(6.0);
+                    ui.label("Share models of Ollama on this computer");
+                    ui.label(
+                        RichText::new(
+                            "Everyone on your Agora server can choose the models you tick. They answer while this app is connected; \
+                             what people send them is processed on this computer.",
+                        )
+                        .small()
+                        .weak(),
+                    );
+                    ui.horizontal(|ui| {
+                        let look = ui.button("Look again").on_hover_text("Asks Ollama for its models again");
+                        let edited = ui
+                            .add(egui::TextEdit::singleline(&mut self.s.ollama_url).hint_text(agora_core::ollama::DEFAULT_URL).desired_width(f32::INFINITY))
+                            .on_hover_text("Where Ollama listens, if not at the usual place")
+                            .lost_focus();
+                        if look.clicked() || (edited && self.s.ollama_url != self.s.ollama_asked) {
+                            changed |= edited;
+                            self.load_ollama_models();
+                        }
+                    });
+                    match &self.s.ollama_models {
+                        Some(Ok(list)) if list.is_empty() => {
+                            ui.weak("Ollama has no models yet: ollama pull <model>");
+                        }
+                        Some(Ok(list)) => {
+                            egui::ScrollArea::vertical().id_salt("ollama-models").max_height(150.0).show(ui, |ui| {
+                                for m in list {
+                                    let mut on = self.s.shared_models.contains(&m.model);
+                                    let full = self.s.shared_models.len() >= agora_core::ollama::MAX_SHARED;
+                                    let about = [
+                                        Some(agora_core::ollama::size_text(m.size)),
+                                        m.vision.then(|| "reads images".to_string()),
+                                        (!m.tools).then(|| "no tools".to_string()),
+                                    ]
+                                    .into_iter()
+                                    .flatten()
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                    ui.horizontal(|ui| {
+                                        if ui.add_enabled(on || !full, egui::Checkbox::new(&mut on, &m.model)).changed() {
+                                            self.s.shared_models.retain(|n| n != &m.model);
+                                            if on {
+                                                self.s.shared_models.push(m.model.clone());
+                                            }
+                                            changed = true;
+                                        }
+                                        ui.weak(about);
+                                    });
+                                }
+                            });
+                            // chosen once, removed from Ollama since: still listed, so it can be unticked
+                            let gone: Vec<String> = self.s.shared_models.iter().filter(|n| !list.iter().any(|m| &m.model == *n)).cloned().collect();
+                            for name in gone {
+                                let mut on = true;
+                                if ui.checkbox(&mut on, format!("{name} (not in Ollama any more)")).changed() {
+                                    self.s.shared_models.retain(|n| n != &name);
+                                    changed = true;
+                                }
+                            }
+                            if self.s.serving > 0 {
+                                ui.weak(format!(
+                                    "Answering {} right now",
+                                    if self.s.serving == 1 { "one request".to_string() } else { format!("{} requests", self.s.serving) }
+                                ));
+                            }
+                        }
+                        Some(Err(e)) => {
+                            ui.colored_label(ui.visuals().error_fg_color, e);
+                            if !self.s.shared_models.is_empty() {
+                                ui.weak(format!("Shared once it runs: {}", self.s.shared_models.join(", ")));
+                            }
+                        }
+                        None => {
+                            ui.weak("Asking Ollama…");
+                        }
                     }
                 }
                 ui.add_space(12.0);

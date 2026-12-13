@@ -22,6 +22,9 @@ const USAGE: &str = "agora-agent: Agora Desktop without a window
   agora-agent serve [options]         stay connected and run tools for chats started elsewhere
   agora-agent ask [options] <prompt>  send one prompt and print the answer
   agora-agent undo --workspace <dir>  put back the files the last answer wrote or edited there
+  agora-agent models                  the models of the Ollama on this computer, and which are shared
+  agora-agent share [<model> …]       share these Ollama models with the people of the server
+                                      (no model: share none); they answer while `serve` or the app runs
 
 Options:
   --workspace <folder>   the project folder for code tools (default: none)
@@ -150,6 +153,36 @@ fn run(args: &[String]) -> Result<(), String> {
             print_policy(&policy);
             Ok(())
         }
+        "models" => {
+            let sharing = cfg.sharing();
+            let all = agora_core::ollama::list(&sharing.url)?;
+            if all.is_empty() {
+                println!("Ollama at {} has no models: ollama pull <model>", sharing.base());
+            }
+            for m in &all {
+                println!("{} {}  ({})", if sharing.models.contains(&m.model) { "shared" } else { "      " }, m.model, agora_core::ollama::size_text(m.size));
+            }
+            for gone in sharing.models.iter().filter(|n| !all.iter().any(|m| &m.model == *n)) {
+                println!("shared {gone}  (not in Ollama any more)");
+            }
+            Ok(())
+        }
+        "share" => {
+            let names: Vec<String> = args[1..].to_vec();
+            if !names.is_empty() {
+                let all = agora_core::ollama::list(&cfg.ollama_url)?;
+                if let Some(unknown) = names.iter().find(|n| !all.iter().any(|m| &m.model == *n)) {
+                    return Err(format!("Ollama has no model called {unknown}: see agora-agent models"));
+                }
+            }
+            cfg.shared_models = names;
+            cfg.save(&paths).map_err(|e| e.to_string())?;
+            match cfg.shared_models.len() {
+                0 => println!("No models are shared."),
+                n => println!("{n} shared while `agora-agent serve` or the app is connected, if your organization allows it (agora-agent status)."),
+            }
+            Ok(())
+        }
         "undo" => {
             let o = options(&args[1..])?;
             let folder = o.workspace.ok_or("undo needs --workspace <folder>")?;
@@ -187,6 +220,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 }
             }));
             host.set_browser(&cfg.browser_path, cfg.browser_headless || std::env::var_os("AGORA_BROWSER_HEADLESS").is_some());
+            host.set_sharing(cfg.sharing());
             if let Some(w) = cfg.wsl() {
                 eprintln!(
                     "[wsl] dev containers{} run inside WSL{}",
@@ -209,6 +243,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     BridgeEvent::Connected => eprintln!("[connection] connected"),
                     BridgeEvent::CallStarted(c) => eprintln!("[tool] {} {}", c.tool, short(&c.input.to_string(), 160)),
                     BridgeEvent::CallFinished { status, .. } => eprintln!("[tool] → {status}"),
+                    BridgeEvent::Serving { model, started } => eprintln!("[shared model] {model} {}", if started { "is asked" } else { "has answered" }),
                     BridgeEvent::Connecting => {}
                 }
             });
@@ -224,6 +259,11 @@ fn run(args: &[String]) -> Result<(), String> {
             }
             if command == "serve" {
                 print_policy(&policy);
+                if policy.share_models {
+                    let shared = host.shared_models();
+                    let names = shared.iter().map(|m| m.model.as_str()).collect::<Vec<_>>().join(", ");
+                    eprintln!("[shared models] {}", if shared.is_empty() { "none (agora-agent share <model>)" } else { &names });
+                }
                 eprintln!("Connected. Ctrl+C ends.");
                 loop {
                     std::thread::sleep(Duration::from_secs(3600));
@@ -358,6 +398,7 @@ fn print_policy(p: &Policy) {
         ),
         None => println!("browser: no"),
     }
+    println!("sharing Ollama models: {}", if p.share_models { "yes" } else { "no" });
     if p.connectors.is_empty() {
         println!("local connectors: none");
     }

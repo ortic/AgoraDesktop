@@ -130,6 +130,8 @@ pub struct Host {
     approver: Arc<dyn Approver>,
     /// `chat|feature|connector|tool` the person allowed for the rest of a chat
     allowed: Mutex<HashSet<String>>,
+    /// the Ollama models the person shares with others
+    sharing: RwLock<crate::ollama::Sharing>,
     events: Box<dyn Fn(HostEvent) + Send + Sync>,
 }
 
@@ -146,12 +148,27 @@ impl Host {
             applying: Mutex::new(()),
             approver,
             allowed: Mutex::new(HashSet::new()),
+            sharing: RwLock::new(Default::default()),
             events: Box::new(events),
         }
     }
 
     pub fn policy(&self) -> Policy {
         self.policy.read().expect("policy").clone()
+    }
+
+    /// Which Ollama models the person shares; tell the server with [`crate::bridge::Bridge::announce_models`].
+    pub fn set_sharing(&self, sharing: crate::ollama::Sharing) {
+        *self.sharing.write().expect("sharing") = sharing;
+    }
+
+    pub fn sharing(&self) -> crate::ollama::Sharing {
+        self.sharing.read().expect("sharing").clone()
+    }
+
+    /// The shared models Ollama has right now, if the organization allows sharing.
+    pub fn shared_models(&self) -> Vec<crate::ollama::LocalModel> {
+        if self.policy().share_models { crate::ollama::shared(&self.sharing()) } else { vec![] }
     }
 
     pub fn set_browser(&self, program: &str, headless: bool) {

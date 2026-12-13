@@ -12,6 +12,12 @@ what only a program on the computer can do for a model:
   your computer (a program the app starts, or a local URL) give the model your local apps and
   resources.
 
+And one thing in the other direction:
+
+- **Models of your computer for everyone.** Models of the [Ollama](https://ollama.com) running
+  on your computer can be shared with the other people of the Agora server: see
+  [Sharing Ollama models](#sharing-ollama-models).
+
 For longer work on code:
 
 - **Project instructions.** `AGENTS.md` (or else `CLAUDE.md`) at the project root is given to the
@@ -132,6 +138,37 @@ commands there through a login shell, with the connector's environment; `~/` in 
 is the home folder in WSL. The browser always runs on Windows. `agora-agent` follows the same
 settings (`wsl`, `wsl_distro`, `wsl_connectors` in `config.toml`).
 
+## Sharing Ollama models
+
+A computer with a good graphics card can offer its models to everyone, without the server
+having to reach it. In *Settings → Share models of Ollama on this computer*, tick the models
+(the list is what `ollama list` shows, without embedding models). They then appear in
+everybody's list of models in Agora, named after the model and this computer, and are used
+like any other model: in the web app, in other people's Agora Desktop, through Agora's API.
+
+```
+someone's chat ──► Agora server ── WebSocket of this app ──► this app ──► Ollama (127.0.0.1:11434)
+```
+
+- An administrator has to allow it first (*Administration → Desktop → Share models*), for
+  everyone or for groups. Shared models are ordinary models in *Administration → Models*:
+  administrators can rename them, limit them to groups or turn them off there.
+- They are offered only while this app (or `agora-agent serve`) is connected. Once a minute
+  the app looks whether Ollama still has them; a model that was removed, or an Ollama that
+  isn't running, takes them out of the list.
+- What people send to such a model, attachments included, passes through this computer and
+  is processed by its Ollama. The app answers only for the models that are ticked, and only
+  with chat completions: nothing else of Ollama or of the computer is reachable this way.
+- The app tells the server the context length Ollama reports for the model. Ollama itself
+  may be set to less (`OLLAMA_CONTEXT_LENGTH`) and then cuts long conversations off silently:
+  set it to what the computer can hold.
+- Stopping an answer ends Ollama's work with the next piece of text it writes, not before.
+
+Without a window: `agora-agent models` lists them, `agora-agent share llama3.3:70b qwen3:8b`
+chooses (`agora-agent share` alone: none), `agora-agent serve` offers them. The settings are
+`ollama_url` (when Ollama isn't at `http://127.0.0.1:11434`) and `shared_models` in
+`config.toml`.
+
 ## Without a window
 
 `agora-agent` signs a computer in and runs the same tools, for build machines or for testing:
@@ -171,7 +208,7 @@ offscreen. Those parts are copied here, because DbCraft's widget crate also carr
 drivers; a shared crate for both apps would be the next step.
 
 Layout: `crates/agora-core` (no window: `api.rs` the server's API, `bridge.rs` the WebSocket,
-`tools/` code, browser and MCP, `bin/agent.rs`), `crates/agora-desktop` (the app).
+`tools/` code, browser and MCP, `ollama.rs` shared models, `bin/agent.rs`), `crates/agora-desktop` (the app).
 
 ## Testing
 

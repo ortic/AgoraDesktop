@@ -197,6 +197,65 @@ chooses (`agora-agent share` alone: none), `agora-agent serve` offers them. The 
 `ollama_url` (when Ollama isn't at `http://127.0.0.1:11434`) and `shared_models` in
 `config.toml`.
 
+### Local model servers
+
+Servers that speak OpenAI's API for chat, speech, images or video (llama-server, a Python
+server of a TTS, image or video model) can be run by the app itself: each is a
+`[[local_servers]]` entry of `config.toml`, and the app starts it when its model is asked for
+and stops it after it was idle (`idle_stop_minutes`, default 10; 0 never). `gpu_budget_gb` is
+the GPU memory all of them may use at once: a model that doesn't fit stops idle servers, least
+recently used first; if the others are working, the request waits (then fails with "computer
+busy"). A server is never stopped in the middle of a request.
+
+```toml
+gpu_budget_gb = 60
+
+[[local_servers]]
+id = "qwen3-tts"
+kind = "speech"                     # chat, speech, image or video
+model = "qwen3-tts"                 # the name the server answers to
+cwd = 'C:\work\local-ai\qwen3-tts'
+command = '.venv\Scripts\python.exe'   # relative paths with a folder are taken from cwd
+args = ["server.py", "--host", "127.0.0.1", "--port", "8081"]
+base_url = "http://127.0.0.1:8081/v1"  # loopback only
+health = "http://127.0.0.1:8081/health"  # answers 200 once the model is loaded
+api_key_file = 'tts-api-key.txt'    # optional; added by the app, never sent to the server
+gpu_gb = 6
+idle_stop_minutes = 30
+shared = true
+# also: env = { … }, start_timeout_seconds (600), context_length (chat), concurrency (1), pinned
+```
+
+- Only commands of this file are run; the server names a model and a path, nothing else. An
+  entry whose `base_url` or `health` isn't on 127.0.0.1/localhost is left out.
+- Per kind only these paths are passed on (relative to `base_url`): chat `POST /chat/completions`;
+  speech `POST /audio/speech`, `GET /audio/voices`; image `POST /images/generations`; video
+  `POST /videos`, `GET /videos/{id}`, `GET /videos/{id}/content`.
+- Stopping is polite first and kills the whole process tree after 15 seconds (the server runs
+  in a process group of its own; on Windows `taskkill /T`). The app, `serve` and Ctrl+C stop
+  every server they started. A server that already answers its `health` when it would be started
+  is used as it runs and never stopped.
+- Chat servers are announced to every server; speech, image and video ones only to a server
+  whose policy names their kind in `shareKinds`.
+- *Settings → Local model servers* shows their state, GPU memory and requests of the last hour,
+  with Start, Stop, Pin and Log; the budget can be set there.
+
+```bash
+agora-agent servers              # list, with state (by their health) and GPU memory
+agora-agent servers test qwen4   # start, wait for health, say how long it took, stop
+agora-agent servers start qwen4  # start by hand, until Ctrl+C
+agora-agent servers pin qwen4    # never idle-stop (unpin)
+agora-agent share qwen4 qwen3-tts llama3.3:70b   # local servers (id or model) and Ollama models
+```
+
+The connection carries, besides Ollama's `llm` (chat only, also answered by local chat servers):
+`model_request { request_id, model, method, path, headers, body | body_base64 }` and
+`model_cancel { request_id }` from the server; `model_status { request_id, state }` (`queued`,
+`starting`, `running`), `model_response_head { request_id, status, headers }`, binary frames
+(one byte: the length of the request id, the id, then at most 256 KB of the answer) and
+`model_response_end` or `model_error { request_id, message }` from the app. `models` entries
+carry `kind` and `state` besides `contextWindow`.
+
 ## Without a window
 
 `agora-agent` signs a computer in and runs the same tools, for build machines or for testing:

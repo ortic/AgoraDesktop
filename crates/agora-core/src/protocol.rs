@@ -19,6 +19,16 @@ pub struct Policy {
     pub cloud: bool,
     /// May share models of the Ollama on this computer with the other people of the server.
     pub share_models: bool,
+    /// Which kinds of models may be shared besides chat models (`speech`, `image`, `video`).
+    /// A server that doesn't send it takes chat models only, and only those are announced to it.
+    pub share_kinds: Vec<String>,
+}
+
+impl Policy {
+    /// Whether a model of this kind may be shared with the people of the server.
+    pub fn shares(&self, kind: crate::local_servers::Kind) -> bool {
+        self.share_models && (kind == crate::local_servers::Kind::Chat || self.share_kinds.iter().any(|k| k == kind.as_str()))
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]

@@ -223,6 +223,11 @@ pub struct State {
     pub ollama_asked: String,
     /// requests of other people the shared models are answering right now
     pub serving: usize,
+    /// the model servers the app starts on demand, and the GPU memory they may use at once
+    pub local_servers: Vec<agora_core::local_servers::ServerConfig>,
+    pub gpu_budget_gb: f64,
+    /// why a server couldn't be started by hand
+    pub local_server_error: Option<String>,
     /// the server has projects (an older one doesn't)
     pub projects_known: bool,
     /// the project being made in the "New project" dialog
@@ -341,7 +346,7 @@ pub struct App {
     rx: Receiver<Event>,
     ctx: egui::Context,
     client: Option<Client>,
-    host: Arc<Host>,
+    pub(crate) host: Arc<Host>,
     bridge: Option<Bridge>,
     /// ends the background polling of the signed-in session
     poll_stop: Arc<AtomicBool>,
@@ -395,6 +400,8 @@ impl App {
         let s = State {
             ollama_url: cfg.ollama_url.clone(),
             shared_models: cfg.shared_models.clone(),
+            local_servers: cfg.local_servers.clone(),
+            gpu_budget_gb: cfg.gpu_budget_gb,
             update_check: !cfg.no_update_check,
             wsl: cfg.wsl,
             wsl_distro: cfg.wsl_distro.clone(),
@@ -457,6 +464,8 @@ impl App {
         self.cfg.wsl_connectors = self.s.wsl_connectors;
         self.cfg.ollama_url = self.s.ollama_url.trim().to_string();
         self.cfg.shared_models = self.s.shared_models.clone();
+        self.cfg.local_servers = self.s.local_servers.clone();
+        self.cfg.gpu_budget_gb = self.s.gpu_budget_gb;
         self.cfg.no_update_check = !self.s.update_check;
         if let Some(paths) = &self.paths
             && let Err(e) = self.cfg.save(paths)

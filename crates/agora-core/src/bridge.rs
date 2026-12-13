@@ -13,6 +13,7 @@ use tungstenite::client::IntoClientRequest;
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Message, WebSocket};
 
+use crate::local_servers::{Kind, Piece};
 use crate::ollama::LocalModel;
 use crate::protocol::{Call, Policy, ToolInfo};
 use crate::tools::{CallCtx, Host};
@@ -43,7 +44,7 @@ pub enum BridgeEvent {
 /// A handle to the running bridge.
 pub struct Bridge {
     stop: Arc<AtomicBool>,
-    out: mpsc::Sender<Value>,
+    out: mpsc::Sender<Outgoing>,
     host: Arc<Host>,
     announced: Announced,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -56,13 +57,13 @@ type Announced = Arc<Mutex<Option<Vec<LocalModel>>>>;
 const MODELS_CHECK: Duration = Duration::from_secs(60);
 
 /// Looks up the shared models and tells the server, when they changed (or `always`).
-fn announce(host: &Arc<Host>, out: &mpsc::Sender<Value>, announced: &Announced, always: bool) {
+fn announce(host: &Arc<Host>, out: &mpsc::Sender<Outgoing>, announced: &Announced, always: bool) {
     let (host, out, announced) = (host.clone(), out.clone(), announced.clone());
     std::thread::spawn(move || {
         let models = host.shared_models();
         let mut last = announced.lock().expect("announced");
         if always || last.as_ref() != Some(&models) {
-            let _ = out.send(crate::ollama::models_message(&models));
+            let _ = out.send(crate::ollama::models_message(&models).into());
             *last = Some(models);
         }
     });
@@ -72,7 +73,7 @@ impl Bridge {
     /// Connects and keeps connected on a thread of its own.
     pub fn start(ws_url: String, token: String, host: Arc<Host>, events: impl Fn(BridgeEvent) + Send + Sync + 'static) -> Bridge {
         let stop = Arc::new(AtomicBool::new(false));
-        let (out, rx) = mpsc::channel::<Value>();
+        let (out, rx) = mpsc::channel::<Outgoing>();
         let announced: Announced = Default::default();
         let thread = {
             let (stop, out, host, announced) = (stop.clone(), out.clone(), host.clone(), announced.clone());
@@ -86,7 +87,7 @@ impl Bridge {
 
     /// Tells the server the connectors' tools again (after one was restarted).
     pub fn send_tools(&self, tools: &[(String, Vec<ToolInfo>)]) {
-        let _ = self.out.send(tools_message(tools));
+        let _ = self.out.send(tools_message(tools).into());
     }
 
     /// Tells the server which Ollama models this computer shares now (after the person
@@ -111,6 +112,141 @@ impl Drop for Bridge {
 
 fn tools_message(tools: &[(String, Vec<ToolInfo>)]) -> Value {
     json!({ "type": "tools", "connectors": tools.iter().map(|(id, tools)| json!({ "id": id, "tools": tools })).collect::<Vec<_>>() })
+}
+
+/// What goes out on the connection: a message, or a piece of a model's answer.
+enum Outgoing {
+    Json(Value),
+    Binary(Vec<u8>),
+}
+
+impl From<Value> for Outgoing {
+    fn from(v: Value) -> Self {
+        Outgoing::Json(v)
+    }
+}
+
+/// A binary frame of `model_response_chunk`: the request id's length (one byte), the id
+/// (UTF-8), then at most [`crate::local_servers::MAX_CHUNK`] bytes of the answer.
+pub fn chunk_frame(request_id: &str, data: &[u8]) -> Vec<u8> {
+    let id = &request_id.as_bytes()[..request_id.len().min(255)];
+    let mut frame = Vec::with_capacity(1 + id.len() + data.len());
+    frame.push(id.len() as u8);
+    frame.extend_from_slice(id);
+    frame.extend_from_slice(data);
+    frame
+}
+
+/// Answers a `model_request`: checks that the model is shared and the path allowed for its
+/// kind, starts its server if need be (telling `model_status`), and passes the answer back as
+/// `model_response_head`, binary chunks and `model_response_end` (or `model_error`).
+fn serve_model_request(host: &Host, msg: &Value, cancel: &AtomicBool, out: &mpsc::Sender<Outgoing>) {
+    let id = msg["request_id"].as_str().unwrap_or_default();
+    let send = |kind: &str, mut v: Value| {
+        v["type"] = json!(kind);
+        v["request_id"] = json!(id);
+        let _ = out.send(v.into());
+    };
+    let fail = |message: String| send("model_error", json!({ "message": message }));
+    let model = msg["model"].as_str().unwrap_or_default();
+    let method = msg["method"].as_str().unwrap_or("POST").to_ascii_uppercase();
+    let path = msg["path"].as_str().unwrap_or_default();
+    let policy = host.policy();
+    if !policy.share_models {
+        return fail("sharing models isn't allowed for this person any more".into());
+    }
+    let sharing = host.sharing();
+    let managed = host.servers().server_for(model).filter(|s| s.shared);
+    let kind = match &managed {
+        Some(s) => s.kind,
+        None if sharing.models.iter().any(|m| m == model) => Kind::Chat,
+        None => return fail(format!("{model} isn't shared from this computer")),
+    };
+    if !policy.shares(kind) {
+        return fail(format!("sharing {} models isn't allowed", kind.as_str()));
+    }
+    if !kind.allows(&method, path) {
+        return fail(format!("{method} {path} isn't passed to {} models", kind.as_str()));
+    }
+    let body = match (msg.get("body_base64").and_then(Value::as_str), msg.get("body")) {
+        (Some(b64), _) => match base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64) {
+            Ok(b) => Some(b),
+            Err(_) => return fail("body_base64 isn't base64".into()),
+        },
+        (None, Some(Value::String(s))) => Some(s.as_bytes().to_vec()),
+        (None, Some(v)) if !v.is_null() => Some(v.to_string().into_bytes()),
+        _ => None,
+    };
+    let lease = match managed {
+        Some(_) => match host.servers().acquire(model, cancel, &|state| send("model_status", json!({ "state": state }))) {
+            Ok(l) => Some(l),
+            Err(e) => return fail(e),
+        },
+        None => {
+            send("model_status", json!({ "state": "running" }));
+            None
+        }
+    };
+    let (base, key) = match &lease {
+        Some(l) => (l.base_url.clone(), l.api_key.clone()),
+        None => (format!("{}/v1", sharing.base()), None),
+    };
+    crate::local_servers::forward(&base, key.as_deref(), &method, path, &msg["headers"], body, cancel, &|piece| match piece {
+        Piece::Head { status, headers } => send("model_response_head", json!({ "status": status, "headers": headers })),
+        Piece::Chunk(d) => {
+            let _ = out.send(Outgoing::Binary(chunk_frame(id, &d)));
+        }
+        Piece::End(None) => send("model_response_end", json!({})),
+        Piece::End(Some(e)) => fail(e),
+    });
+}
+
+/// A chat request of a server that only knows `llm` (Ollama's way) for a managed chat server:
+/// the same `llmHead`, `llmChunk` (whole lines) and `llmEnd`.
+fn relay_managed(host: &Host, path: &str, body: &Value, cancel: &AtomicBool, send: &dyn Fn(&str, Value)) {
+    let refuse = |status: u16, message: &str| {
+        send("llmHead", json!({ "status": status }));
+        send("llmChunk", json!({ "data": json!({ "error": { "message": message } }).to_string() }));
+        send("llmEnd", json!({ "error": null }));
+    };
+    let model = body["model"].as_str().unwrap_or_default();
+    if !host.policy().share_models {
+        return refuse(403, "sharing models isn't allowed for this person any more");
+    }
+    if path != "/chat/completions" {
+        return refuse(404, "only chat completions are answered for shared models");
+    }
+    let lease = match host.servers().acquire(model, cancel, &|_| {}) {
+        Ok(l) => l,
+        Err(e) => return refuse(503, &e),
+    };
+    let headed = std::cell::Cell::new(false);
+    let pending = std::cell::RefCell::new(Vec::<u8>::new());
+    let headers = json!({ "content-type": "application/json" });
+    crate::local_servers::forward(&lease.base_url, lease.api_key.as_deref(), "POST", path, &headers, Some(body.to_string().into_bytes()), cancel, &|piece| {
+        match piece {
+            Piece::Head { status, .. } => {
+                headed.set(true);
+                send("llmHead", json!({ "status": status }));
+            }
+            Piece::Chunk(d) => {
+                let mut buf = pending.borrow_mut();
+                buf.extend(d);
+                while let Some(at) = buf.iter().position(|b| *b == b'\n') {
+                    let line: Vec<u8> = buf.drain(..=at).collect();
+                    send("llmChunk", json!({ "data": String::from_utf8_lossy(&line) }));
+                }
+            }
+            Piece::End(e) if !headed.get() => refuse(502, e.as_deref().unwrap_or("no answer")),
+            Piece::End(e) => {
+                let rest = std::mem::take(&mut *pending.borrow_mut());
+                if !rest.is_empty() {
+                    send("llmChunk", json!({ "data": String::from_utf8_lossy(&rest) }));
+                }
+                send("llmEnd", json!({ "error": e }));
+            }
+        }
+    });
 }
 
 type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
@@ -140,8 +276,8 @@ fn run(
     host: Arc<Host>,
     events: Arc<dyn Fn(BridgeEvent) + Send + Sync>,
     stop: Arc<AtomicBool>,
-    out: mpsc::Sender<Value>,
-    rx: mpsc::Receiver<Value>,
+    out: mpsc::Sender<Outgoing>,
+    rx: mpsc::Receiver<Outgoing>,
     announced: Announced,
 ) {
     let mut wait = Duration::from_secs(1);
@@ -175,8 +311,8 @@ fn session(
     host: &Arc<Host>,
     events: &Arc<dyn Fn(BridgeEvent) + Send + Sync>,
     stop: &AtomicBool,
-    out: &mpsc::Sender<Value>,
-    rx: &mpsc::Receiver<Value>,
+    out: &mpsc::Sender<Outgoing>,
+    rx: &mpsc::Receiver<Outgoing>,
     announced: &Announced,
 ) -> End {
     let mut request = match url.into_client_request() {
@@ -210,13 +346,17 @@ fn session(
         // Ollama may have been started or stopped, or a model pulled or removed, since
         if models_checked.elapsed() > MODELS_CHECK {
             models_checked = Instant::now();
-            if host.policy().share_models && !host.sharing().models.is_empty() {
+            if host.policy().share_models && !host.sharing().is_empty() {
                 announce(host, out, announced, false);
             }
         }
         let mut failed = None;
         while let Ok(msg) = rx.try_recv() {
-            if let Err(e) = ws.send(Message::Text(msg.to_string().into())) {
+            let frame = match msg {
+                Outgoing::Json(v) => Message::Text(v.to_string().into()),
+                Outgoing::Binary(b) => Message::Binary(b.into()),
+            };
+            if let Err(e) = ws.send(frame) {
                 failed = Some(e.to_string());
                 break;
             }
@@ -251,7 +391,7 @@ fn session(
                 std::thread::spawn(move || {
                     let share = policy.share_models;
                     let tools = host.set_policy(policy);
-                    let _ = out.send(tools_message(&tools));
+                    let _ = out.send(tools_message(&tools).into());
                     // a server that doesn't know shared models has no use for the message
                     if share || announced.lock().expect("announced").as_ref().is_some_and(|m| !m.is_empty()) {
                         announce(&host, &out, &announced, true);
@@ -270,12 +410,36 @@ fn session(
                     let send = |kind: &str, mut v: Value| {
                         v["type"] = json!(kind);
                         v["id"] = json!(id);
-                        let _ = out.send(v);
+                        let _ = out.send(v.into());
                     };
-                    crate::ollama::relay(&host.sharing(), host.policy().share_models, msg["path"].as_str().unwrap_or_default(), &msg["body"], &cancel, &send);
+                    let path = msg["path"].as_str().unwrap_or_default();
+                    if host.servers().server_for(&model).is_some_and(|s| s.shared) {
+                        relay_managed(&host, path, &msg["body"], &cancel, &send);
+                    } else {
+                        crate::ollama::relay(&host.sharing(), host.policy().share_models, path, &msg["body"], &cancel, &send);
+                    }
                     cancels.lock().expect("cancels").remove(&id);
                     events(BridgeEvent::Serving { model, started: false });
                 });
+            }
+            // the same for any kind of shared model, answered in pieces (binary frames)
+            "model_request" => {
+                let Some(id) = msg["request_id"].as_str().map(String::from) else { continue };
+                let cancel = Arc::new(AtomicBool::new(false));
+                cancels.lock().expect("cancels").insert(id.clone(), cancel.clone());
+                let (host, out, events, cancels) = (host.clone(), out.clone(), events.clone(), cancels.clone());
+                std::thread::spawn(move || {
+                    let model = msg["model"].as_str().unwrap_or_default().to_string();
+                    events(BridgeEvent::Serving { model: model.clone(), started: true });
+                    serve_model_request(&host, &msg, &cancel, &out);
+                    cancels.lock().expect("cancels").remove(&id);
+                    events(BridgeEvent::Serving { model, started: false });
+                });
+            }
+            "model_cancel" => {
+                if let Some(c) = msg["request_id"].as_str().and_then(|id| cancels.lock().expect("cancels").get(id).cloned()) {
+                    c.store(true, Ordering::SeqCst);
+                }
             }
             "call" => {
                 let Ok(call) = serde_json::from_value::<Call>(msg.clone()) else { continue };
@@ -288,14 +452,14 @@ fn session(
                     let id = call.id.clone();
                     let progress = move |text: &str| {
                         if !text.is_empty() {
-                            let _ = progress_out.send(json!({ "type": "progress", "id": id, "text": text }));
+                            let _ = progress_out.send(json!({ "type": "progress", "id": id, "text": text }).into());
                         }
                     };
                     let result =
                         host.run(&call, &CallCtx { id: &call.id, chat: &call.chat_id, message: &call.message_id, cancel: &cancel, progress: &progress });
                     cancels.lock().expect("cancels").remove(&call.id);
                     let _ =
-                        out.send(json!({ "type": "result", "id": call.id, "content": result.content, "isError": result.is_error, "status": result.status, "media": result.media }));
+                        out.send(json!({ "type": "result", "id": call.id, "content": result.content, "isError": result.is_error, "status": result.status, "media": result.media }).into());
                     events(BridgeEvent::CallFinished { id: call.id.clone(), status: result.status.to_string() });
                 });
             }
@@ -313,4 +477,90 @@ fn session(
         c.store(true, Ordering::SeqCst);
     }
     end
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::local_servers::tests::{free_port, python_server};
+    use crate::tools::{ApprovalRequest, Approver, Decision};
+
+    struct No;
+    impl Approver for No {
+        fn ask(&self, _: &ApprovalRequest, _: &AtomicBool) -> Decision {
+            Decision::Deny
+        }
+    }
+
+    fn collect(host: &Host, msg: Value) -> Vec<Outgoing> {
+        let (tx, rx) = mpsc::channel();
+        serve_model_request(host, &msg, &AtomicBool::new(false), &tx);
+        drop(tx);
+        rx.into_iter().collect()
+    }
+
+    fn json_of(o: &[Outgoing]) -> Vec<Value> {
+        o.iter().filter_map(|o| if let Outgoing::Json(v) = o { Some(v.clone()) } else { None }).collect()
+    }
+
+    #[test]
+    fn shared_models_of_any_kind_are_answered_through_the_bridge() {
+        if std::process::Command::new("python3").arg("--version").output().is_err() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("agora-bridge-models-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tts = python_server(&dir, free_port());
+        let mut chat = python_server(&dir, free_port());
+        chat.kind = Kind::Chat;
+        chat.context_length = Some(131072);
+        let host = Host::new(crate::config::Paths { config_dir: dir.join("c"), data_dir: dir.join("d") }, Arc::new(No), |_| {});
+        host.set_sharing(crate::ollama::Sharing { gpu_budget_gb: 60.0, servers: vec![tts.clone(), chat.clone()], ..Default::default() });
+        // a server that knows only chat models is told only those
+        host.set_policy(Policy { share_models: true, ..Default::default() });
+        let listed = host.shared_models();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(serde_json::to_value(&listed[0]).unwrap()["contextWindow"], 131072);
+        assert_eq!(listed[0].state, "stopped");
+        let request = json!({ "type": "model_request", "request_id": "r1", "model": tts.model, "method": "POST", "path": "/audio/speech",
+            "headers": { "content-type": "application/json", "authorization": "Bearer stolen" }, "body": { "input": "Hoi" } });
+        let refused = json_of(&collect(&host, request.clone()));
+        assert_eq!(refused[0]["type"], "model_error");
+        assert!(refused[0]["message"].as_str().unwrap().contains("speech"), "{refused:?}");
+        host.set_policy(Policy { share_models: true, share_kinds: vec!["speech".into()], ..Default::default() });
+        assert_eq!(host.shared_models().len(), 2);
+        // a path that isn't allowed for the kind never reaches the server
+        let mut wrong = request.clone();
+        wrong["path"] = json!("/chat/completions");
+        assert_eq!(json_of(&collect(&host, wrong))[0]["type"], "model_error");
+        assert_eq!(host.servers().list()[0].state, crate::local_servers::State::Stopped);
+        // the right one starts the server and comes back in binary chunks
+        let got = collect(&host, request);
+        let msgs = json_of(&got);
+        let types: Vec<&str> = msgs.iter().map(|m| m["type"].as_str().unwrap()).collect();
+        assert_eq!(types, ["model_status", "model_status", "model_response_head", "model_response_end"]);
+        assert_eq!((msgs[0]["state"].as_str(), msgs[1]["state"].as_str()), (Some("starting"), Some("running")));
+        assert_eq!(msgs[2]["headers"]["content-type"], "audio/mpeg");
+        let body: Vec<u8> = got
+            .iter()
+            .filter_map(|o| if let Outgoing::Binary(b) = o { Some(b) } else { None })
+            .flat_map(|b| {
+                assert_eq!(&b[..3], b"\x02r1");
+                b[3..].to_vec()
+            })
+            .collect();
+        // the key comes from this computer, not from the request
+        assert_eq!(String::from_utf8(body).unwrap(), "ID3Bearer local-secret|{\"input\":\"Hoi\"}");
+        // a chat server answers today's `llm` message too
+        let seen = Mutex::new(vec![]);
+        relay_managed(&host, "/chat/completions", &json!({ "model": chat.model, "messages": [] }), &AtomicBool::new(false), &|k, v| {
+            seen.lock().unwrap().push((k.to_string(), v))
+        });
+        let seen = seen.into_inner().unwrap();
+        assert_eq!(seen[0], ("llmHead".to_string(), json!({ "status": 200 })));
+        assert!(seen[1].1["data"].as_str().unwrap().contains("\"messages\":[]"), "{seen:?}");
+        assert_eq!(seen.last().unwrap(), &("llmEnd".to_string(), json!({ "error": null })));
+        drop(host);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

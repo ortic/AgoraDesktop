@@ -892,6 +892,9 @@ impl App {
                         }
                     }
                 }
+                if !self.s.local_servers.is_empty() {
+                    changed |= self.local_servers_ui(ui);
+                }
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     if ui.button("Close").clicked() {
@@ -973,6 +976,118 @@ impl App {
 
 /// A row of widgets in the middle of the available width (its width is known from the frame
 /// before).
+impl App {
+    /// The model servers of `config.toml`: their state, Start / Stop / Pin / Log, and which
+    /// are shared. Returns whether a setting changed.
+    fn local_servers_ui(&mut self, ui: &mut Ui) -> bool {
+        use agora_core::local_servers::State as S;
+        let mut changed = false;
+        let servers = self.host.servers();
+        let list = servers.list();
+        let (used, _) = servers.budget();
+        let budget = self.s.gpu_budget_gb;
+        ui.add_space(6.0);
+        ui.label("Local model servers");
+        ui.label(
+            RichText::new(
+                "Started when someone asks for their model, stopped when idle. Shared ones are offered to everyone on your Agora server; \
+                 what people send them is processed on this computer. Add or change servers in config.toml.",
+            )
+            .small()
+            .weak(),
+        );
+        ui.horizontal(|ui| {
+            ui.label(if budget > 0.0 { format!("GPU memory: {used:.0} of {budget:.0} GB") } else { format!("GPU memory: {used:.0} GB (no limit)") });
+            ui.label("Budget");
+            changed |= ui.add(egui::DragValue::new(&mut self.s.gpu_budget_gb).range(0.0..=1024.0).suffix(" GB")).on_hover_text("0: no limit").changed();
+        });
+        // as saved; the manager leaves out entries that fail their check
+        let infos: Vec<agora_core::local_servers::ServerInfo> = self
+            .s
+            .local_servers
+            .iter()
+            .map(|c| {
+                list.iter().find(|l| l.id == c.id).cloned().unwrap_or_else(|| agora_core::local_servers::ServerInfo {
+                    id: c.id.clone(),
+                    model: c.model.clone(),
+                    kind: c.kind,
+                    state: S::Stopped,
+                    gpu_gb: c.gpu_gb,
+                    shared: c.shared,
+                    pinned: c.pinned,
+                    external: false,
+                    in_flight: 0,
+                    requests_last_hour: 0,
+                    context_length: c.context_length,
+                    error: c.check().err(),
+                })
+            })
+            .collect();
+        for (i, info) in infos.iter().enumerate() {
+            ui.horizontal(|ui| {
+                let share_allowed = self.s.policy.shares(info.kind);
+                let mut shared = self.s.local_servers[i].shared;
+                let label = format!("{} ({})", info.model, info.kind.as_str());
+                if ui
+                    .add_enabled(share_allowed || shared, egui::Checkbox::new(&mut shared, label))
+                    .on_hover_text(if share_allowed {
+                        "Shared with the people of your Agora server"
+                    } else {
+                        "Your organization doesn't take this kind of model"
+                    })
+                    .changed()
+                {
+                    self.s.local_servers[i].shared = shared;
+                    changed = true;
+                }
+                let state = match info.state {
+                    S::Ready if info.external => "ready (started elsewhere)".to_string(),
+                    S::Working => format!("working ({})", info.in_flight),
+                    s => s.as_str().to_string(),
+                };
+                ui.weak(format!("{state}, {} GB, {} in the last hour", info.gpu_gb, info.requests_last_hour));
+                match info.state {
+                    S::Stopped | S::Failed => {
+                        if ui.small_button("Start").clicked()
+                            && let Err(e) = servers.start(&info.id)
+                        {
+                            self.s.local_server_error = Some(e);
+                        }
+                    }
+                    _ => {
+                        if ui.small_button("Stop").clicked() {
+                            let id = info.id.clone();
+                            let host = self.host.clone();
+                            // a polite stop may take a few seconds
+                            std::thread::spawn(move || host.servers().stop(&id));
+                        }
+                    }
+                }
+                let mut pinned = info.pinned;
+                if ui.toggle_value(&mut pinned, "Pin").on_hover_text("Never stop it for being idle").changed() {
+                    servers.pin(&info.id, pinned);
+                    self.s.local_servers[i].pinned = pinned;
+                    changed = true;
+                }
+            });
+            if let Some(e) = &info.error {
+                ui.colored_label(ui.visuals().error_fg_color, e.lines().next().unwrap_or_default());
+            }
+            egui::CollapsingHeader::new(RichText::new("Log").small()).id_salt(("local-server-log", &info.id)).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt(("log", &info.id)).max_height(160.0).stick_to_bottom(true).show(ui, |ui| {
+                    ui.label(RichText::new(servers.log(&info.id)).monospace().small());
+                });
+            });
+        }
+        if let Some(e) = &self.s.local_server_error {
+            ui.colored_label(ui.visuals().error_fg_color, e);
+        }
+        // states change on their own (starting, idle stop)
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+        changed
+    }
+}
+
 fn centered_row(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
     let id = ui.id().with(id);
     let known: f32 = ui.data(|d| d.get_temp(id)).unwrap_or(0.0);

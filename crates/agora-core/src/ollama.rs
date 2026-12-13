@@ -29,22 +29,34 @@ pub struct LocalModel {
     pub vision: bool,
     pub tools: bool,
     pub reasoning: bool,
+    /// what it does; a server that doesn't know kinds is only told chat models
+    pub kind: crate::local_servers::Kind,
+    /// `ready`, `stopped`, `starting`, `working` or `failed` (a stopped model starts on demand)
+    pub state: String,
     /// bytes on disk (for the list in the settings; the server doesn't use it)
     #[serde(skip_serializing)]
     pub size: u64,
 }
 
-/// What the person shares: which Ollama, and which of its models.
+/// What the person shares: which Ollama, and which of its models; and the local servers the
+/// app runs itself (only those marked `shared` are offered).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Sharing {
     /// empty: [`DEFAULT_URL`]
     pub url: String,
     pub models: Vec<String>,
+    pub gpu_budget_gb: f64,
+    pub servers: Vec<crate::local_servers::ServerConfig>,
 }
 
 impl Sharing {
     pub fn base(&self) -> String {
         base(&self.url)
+    }
+
+    /// Nothing is offered.
+    pub fn is_empty(&self) -> bool {
+        self.models.is_empty() && !self.servers.iter().any(|s| s.shared)
     }
 }
 
@@ -120,6 +132,8 @@ fn describe(name: &str, size: u64, show: &Value) -> Option<LocalModel> {
         vision: has("vision", false),
         tools: has("tools", true),
         reasoning: has("thinking", false),
+        kind: crate::local_servers::Kind::Chat,
+        state: "ready".into(),
         size,
     })
 }
@@ -237,7 +251,10 @@ mod tests {
         let old = describe("llama3", 1, &Value::Null).unwrap();
         assert!(old.tools && !old.vision && old.context_window.is_none());
         let sent = serde_json::to_value(&m).unwrap();
-        assert_eq!(sent, json!({ "model": "gemma3:12b", "contextWindow": 131072, "vision": true, "tools": false, "reasoning": true }));
+        assert_eq!(
+            sent,
+            json!({ "model": "gemma3:12b", "contextWindow": 131072, "vision": true, "tools": false, "reasoning": true, "kind": "chat", "state": "ready" })
+        );
     }
 
     /// A stand-in for Ollama: answers one request with `response` and gives back what it was sent.
@@ -278,7 +295,7 @@ mod tests {
         let (url, server) = fake_ollama(
             "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"Grüezi\"}}]}\n\ndata: [DONE]\n\n",
         );
-        let sharing = Sharing { url, models: vec!["llama3".into()] };
+        let sharing = Sharing { url, models: vec!["llama3".into()], ..Default::default() };
         let got = collect(&sharing, true, "/chat/completions", &json!({ "model": "llama3", "stream": true, "messages": [] }));
         let request = server.join().unwrap();
         assert!(request.starts_with("POST /v1/chat/completions "), "{request}");
@@ -291,7 +308,7 @@ mod tests {
 
     #[test]
     fn only_shared_models_are_answered_for() {
-        let sharing = Sharing { url: "http://127.0.0.1:9".into(), models: vec!["llama3".into()] };
+        let sharing = Sharing { url: "http://127.0.0.1:9".into(), models: vec!["llama3".into()], ..Default::default() };
         let status = |got: &[(String, Value)]| got[0].1["status"].as_u64().unwrap();
         assert_eq!(status(&collect(&sharing, true, "/chat/completions", &json!({ "model": "secret-model" }))), 404);
         assert_eq!(status(&collect(&sharing, false, "/chat/completions", &json!({ "model": "llama3" }))), 403);

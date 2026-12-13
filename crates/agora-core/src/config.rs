@@ -75,6 +75,10 @@ pub struct Config {
     pub shared_models: Vec<String>,
     /// Don't look for a new version of the app when it starts.
     pub no_update_check: bool,
+    /// The GPU memory (GB) the local servers may use at once; 0: no limit.
+    pub gpu_budget_gb: f64,
+    /// Model servers the app starts when their model is asked for, and stops when idle.
+    pub local_servers: Vec<crate::local_servers::ServerConfig>,
 }
 
 impl Config {
@@ -95,9 +99,14 @@ impl Config {
         (self.wsl && crate::tools::wsl::available()).then(|| crate::tools::wsl::Wsl { distro: self.wsl_distro.clone(), connectors: self.wsl_connectors })
     }
 
-    /// What this computer shares of its Ollama.
+    /// What this computer shares: of its Ollama, and its local servers.
     pub fn sharing(&self) -> crate::ollama::Sharing {
-        crate::ollama::Sharing { url: self.ollama_url.clone(), models: self.shared_models.clone() }
+        crate::ollama::Sharing {
+            url: self.ollama_url.clone(),
+            models: self.shared_models.clone(),
+            gpu_budget_gb: self.gpu_budget_gb,
+            servers: self.local_servers.clone(),
+        }
     }
 
     pub fn signed_in(&self) -> bool {

@@ -6,6 +6,7 @@ pub mod api;
 pub mod bridge;
 pub mod commands;
 pub mod config;
+pub mod local_servers;
 pub mod ollama;
 pub mod protocol;
 pub mod tools;

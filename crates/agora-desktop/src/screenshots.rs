@@ -240,6 +240,22 @@ fn settings() {
     ]));
     s.shared_models = vec!["llama3.3:70b".into(), "qwen3:8b".into()];
     s.serving = 1;
+    let server = |id: &str, kind, gpu_gb, shared| agora_core::local_servers::ServerConfig {
+        id: id.into(),
+        kind,
+        model: id.into(),
+        command: "server".into(),
+        base_url: "http://127.0.0.1:8080/v1".into(),
+        health: "http://127.0.0.1:8080/health".into(),
+        gpu_gb,
+        shared,
+        ..Default::default()
+    };
+    s.local_servers = vec![
+        server("qwen4-35b-a3b", agora_core::local_servers::Kind::Chat, 41.0, true),
+        server("qwen3-tts", agora_core::local_servers::Kind::Speech, 6.0, false),
+    ];
+    s.gpu_budget_gb = 60.0;
     s.update_check = true;
     s.update = crate::app::UpdateState::Available(agora_core::update::Release {
         version: "0.2.0".into(),

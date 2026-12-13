@@ -23,8 +23,13 @@ const USAGE: &str = "agora-agent: Agora Desktop without a window
   agora-agent ask [options] <prompt>  send one prompt and print the answer
   agora-agent undo --workspace <dir>  put back the files the last answer wrote or edited there
   agora-agent models                  the models of the Ollama on this computer, and which are shared
-  agora-agent share [<model> …]       share these Ollama models with the people of the server
-                                      (no model: share none); they answer while `serve` or the app runs
+  agora-agent share [<name> …]        share these Ollama models or local servers (id or model) with
+                                      the people of the server (none: share nothing); they answer
+                                      while `serve` or the app runs
+  agora-agent servers                 the local model servers of config.toml, with state and GPU memory
+  agora-agent servers start <id>      start one by hand and keep it running until Ctrl+C
+  agora-agent servers test <id>       start one, wait until it answers, say how long it took, stop it
+  agora-agent servers pin <id>        never stop it for being idle (unpin: the default again)
   agora-agent update [--check]        install the newest version of Agora Desktop (--check: only tell)
 
 Options:
@@ -170,20 +175,25 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         "share" => {
             let names: Vec<String> = args[1..].to_vec();
-            if !names.is_empty() {
+            for s in cfg.local_servers.iter_mut() {
+                s.shared = names.iter().any(|n| n == &s.id || n == &s.model);
+            }
+            let ollama: Vec<String> = names.iter().filter(|n| !cfg.local_servers.iter().any(|s| &&s.id == n || &&s.model == n)).cloned().collect();
+            if !ollama.is_empty() {
                 let all = agora_core::ollama::list(&cfg.ollama_url)?;
-                if let Some(unknown) = names.iter().find(|n| !all.iter().any(|m| &m.model == *n)) {
-                    return Err(format!("Ollama has no model called {unknown}: see agora-agent models"));
+                if let Some(unknown) = ollama.iter().find(|n| !all.iter().any(|m| &m.model == *n)) {
+                    return Err(format!("neither Ollama nor a local server has a model called {unknown}: see agora-agent models and agora-agent servers"));
                 }
             }
-            cfg.shared_models = names;
+            cfg.shared_models = ollama;
             cfg.save(&paths).map_err(|e| e.to_string())?;
-            match cfg.shared_models.len() {
+            match cfg.shared_models.len() + cfg.local_servers.iter().filter(|s| s.shared).count() {
                 0 => println!("No models are shared."),
                 n => println!("{n} shared while `agora-agent serve` or the app is connected, if your organization allows it (agora-agent status)."),
             }
             Ok(())
         }
+        "servers" => servers(&paths, &mut cfg, &args[1..]),
         "update" => {
             agora_core::update::clean_up();
             let check_only = match args.get(1).map(String::as_str) {
@@ -293,10 +303,27 @@ fn run(args: &[String]) -> Result<(), String> {
                     let names = shared.iter().map(|m| m.model.as_str()).collect::<Vec<_>>().join(", ");
                     eprintln!("[shared models] {}", if shared.is_empty() { "none (agora-agent share <model>)" } else { &names });
                 }
-                eprintln!("Connected. Ctrl+C ends.");
-                loop {
-                    std::thread::sleep(Duration::from_secs(3600));
+                if !cfg.local_servers.is_empty() {
+                    let (_, budget) = host.servers().budget();
+                    eprintln!(
+                        "[local servers] {} (start on demand{})",
+                        cfg.local_servers
+                            .iter()
+                            .map(|s| format!("{} ({} GB{})", s.id, s.gpu_gb, if s.shared { ", shared" } else { "" }))
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        if budget > 0.0 { format!(", {budget} GB at most") } else { String::new() }
+                    );
                 }
+                eprintln!("Connected. Ctrl+C ends.");
+                let stop = ctrl_c();
+                while !stop.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                eprintln!("Stopping the local servers…");
+                drop(bridge);
+                host.servers().stop_everything();
+                return Ok(());
             }
             // connectors report their tools right after the policy arrives
             std::thread::sleep(Duration::from_millis(if o.connectors { 1500 } else { 200 }));
@@ -394,6 +421,102 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         other => Err(format!("unknown command {other}\n\n{USAGE}")),
+    }
+}
+
+/// Set once Ctrl+C was pressed (the local servers are stopped before the agent ends: they run
+/// in process groups of their own, which Ctrl+C doesn't reach).
+fn ctrl_c() -> Arc<AtomicBool> {
+    let flag = Arc::new(AtomicBool::new(false));
+    let set = flag.clone();
+    if let Err(e) = ctrlc::set_handler(move || set.store(true, Ordering::SeqCst)) {
+        eprintln!("Ctrl+C can't be caught ({e}): end the local servers by hand");
+    }
+    flag
+}
+
+/// `agora-agent servers …`
+fn servers(paths: &Paths, cfg: &mut Config, args: &[String]) -> Result<(), String> {
+    use agora_core::local_servers::{self, Manager};
+    local_servers::check_all(&cfg.local_servers)?;
+    let find = |cfg: &Config, id: Option<&String>| -> Result<usize, String> {
+        let id = id.ok_or("which one? give its id (agora-agent servers lists them)")?;
+        cfg.local_servers.iter().position(|s| &s.id == id || &s.model == id).ok_or(format!("no local server called {id} in {}", paths.config_file().display()))
+    };
+    match args.first().map(String::as_str) {
+        None => {
+            if cfg.local_servers.is_empty() {
+                println!("No local servers: add [[local_servers]] entries to {}", paths.config_file().display());
+                return Ok(());
+            }
+            let mut running = 0.0;
+            for s in &cfg.local_servers {
+                // another process (the app, `serve`) may run it: only its health tells
+                let up = local_servers::healthy(s);
+                if up {
+                    running += s.gpu_gb;
+                }
+                println!(
+                    "{:<10} {:<16} {:<7} {:<24} {:>5} GB  {}{}",
+                    if up { "running" } else { "stopped" },
+                    s.id,
+                    s.kind.as_str(),
+                    s.model,
+                    s.gpu_gb,
+                    if s.shared { "shared" } else { "not shared" },
+                    match (s.pinned, s.idle_stop_minutes) {
+                        (true, _) | (_, 0) => ", never idle-stopped".to_string(),
+                        (_, m) => format!(", stops after {m} idle minutes"),
+                    }
+                );
+            }
+            if cfg.gpu_budget_gb > 0.0 {
+                println!("GPU memory: {running} of {} GB", cfg.gpu_budget_gb);
+            }
+            Ok(())
+        }
+        Some(verb @ ("start" | "test")) => {
+            let i = find(cfg, args.get(1))?;
+            let s = cfg.local_servers[i].clone();
+            if local_servers::healthy(&s) {
+                return Err(format!("{} runs already ({} answers)", s.id, s.health));
+            }
+            let manager = Manager::new();
+            manager.configure(cfg.gpu_budget_gb, &cfg.local_servers);
+            let since = std::time::Instant::now();
+            manager.start(&s.id)?;
+            eprintln!("starting {} (at most {} seconds)…", s.id, s.start_timeout_seconds);
+            let took = manager.wait_ready(&s.id, since).map_err(|e| format!("{} didn't start: {e}", s.id))?;
+            println!("{} answers after {:.1} seconds, at {}", s.id, took.as_secs_f64(), s.base_url);
+            if verb == "test" {
+                manager.stop(&s.id);
+                println!("stopped again");
+                return Ok(());
+            }
+            println!("Ctrl+C stops it.");
+            let stop = ctrl_c();
+            while !stop.load(Ordering::SeqCst) && manager.list().iter().any(|x| x.id == s.id && x.state == local_servers::State::Ready) {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            if let Some(e) = manager.list().into_iter().find(|x| x.id == s.id).and_then(|x| x.error) {
+                eprintln!("{e}");
+            }
+            manager.stop(&s.id);
+            Ok(())
+        }
+        Some(verb @ ("pin" | "unpin")) => {
+            let i = find(cfg, args.get(1))?;
+            cfg.local_servers[i].pinned = verb == "pin";
+            cfg.save(paths).map_err(|e| e.to_string())?;
+            println!(
+                "{} {} (from the next start of the app or `serve`)",
+                cfg.local_servers[i].id,
+                if verb == "pin" { "is never stopped for being idle" } else { "stops when idle again" }
+            );
+            Ok(())
+        }
+        Some("stop") => Err("a server belongs to the program that started it: end `servers start` with Ctrl+C, or stop it in the app's settings; `serve` stops its servers when idle and when it ends".into()),
+        Some(other) => Err(format!("unknown: servers {other} (see agora-agent)")),
     }
 }
 

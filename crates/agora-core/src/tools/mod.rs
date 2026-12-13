@@ -132,6 +132,8 @@ pub struct Host {
     allowed: Mutex<HashSet<String>>,
     /// the Ollama models the person shares with others
     sharing: RwLock<crate::ollama::Sharing>,
+    /// the model servers the app starts and stops
+    servers: crate::local_servers::Manager,
     events: Box<dyn Fn(HostEvent) + Send + Sync>,
 }
 
@@ -149,6 +151,7 @@ impl Host {
             approver,
             allowed: Mutex::new(HashSet::new()),
             sharing: RwLock::new(Default::default()),
+            servers: crate::local_servers::Manager::new(),
             events: Box::new(events),
         }
     }
@@ -158,8 +161,16 @@ impl Host {
     }
 
     /// Which Ollama models the person shares; tell the server with [`crate::bridge::Bridge::announce_models`].
+    /// The local servers' list and budget go to [`Host::servers`] (running ones configured the
+    /// same go on running).
     pub fn set_sharing(&self, sharing: crate::ollama::Sharing) {
+        self.servers.configure(sharing.gpu_budget_gb, &sharing.servers);
         *self.sharing.write().expect("sharing") = sharing;
+    }
+
+    /// The model servers the app starts and stops.
+    pub fn servers(&self) -> &crate::local_servers::Manager {
+        &self.servers
     }
 
     pub fn sharing(&self) -> crate::ollama::Sharing {
@@ -167,8 +178,38 @@ impl Host {
     }
 
     /// The shared models Ollama has right now, if the organization allows sharing.
+    /// With them the shared local servers of the kinds the organization takes, whether they run
+    /// or not (they start on demand).
     pub fn shared_models(&self) -> Vec<crate::ollama::LocalModel> {
-        if self.policy().share_models { crate::ollama::shared(&self.sharing()) } else { vec![] }
+        let policy = self.policy();
+        if !policy.share_models {
+            return vec![];
+        }
+        let sharing = self.sharing();
+        let mut out: Vec<crate::ollama::LocalModel> = self
+            .servers
+            .list()
+            .into_iter()
+            .filter(|s| s.shared && policy.shares(s.kind))
+            .map(|s| crate::ollama::LocalModel {
+                model: s.model,
+                context_window: s.context_length,
+                vision: false,
+                tools: s.kind == crate::local_servers::Kind::Chat,
+                reasoning: false,
+                kind: s.kind,
+                state: s.state.as_str().into(),
+                size: 0,
+            })
+            .collect();
+        // a managed server wins over an Ollama model of the same name
+        for m in crate::ollama::shared(&sharing) {
+            if !out.iter().any(|o| o.model == m.model) {
+                out.push(m);
+            }
+        }
+        out.truncate(crate::ollama::MAX_SHARED);
+        out
     }
 
     pub fn set_browser(&self, program: &str, headless: bool) {

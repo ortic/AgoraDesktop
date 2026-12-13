@@ -20,7 +20,7 @@
   (public, no token); only Windows zips exist, so elsewhere it only tells. The swap (rename running exe to `.old`)
   was never run on Windows itself. Version = Cargo.toml's; release.yml refuses a tag that differs.
   Releasing: bump `[workspace.package] version`, commit, `git tag -a vX.Y.Z` + push the tag; Release workflow
-  takes ~5 min. v0.2.0 (first with self-update) released 2026-12-13; v0.3.0 (web-app parity) same day; v0.4.0 (first with installers) same day.
+  takes ~5 min. v0.2.0 (first with self-update) released 2026-12-13; v0.3.0 (web-app parity) same day; v0.4.0 (first with installers) same day; v0.5.0 (local model servers) same day.
 - The server side of shared models was merged into Agora's master (c63491e, 2026-12-13); the server has no
   releases/tags, deploying it is separate.
 - Windows installer (2026-12-13): `installer/agora-desktop.iss` (Inno Setup, per-user, built in release.yml).

@@ -1,7 +1,7 @@
 //! The app: what it knows ([`State`]), what happens in the background (worker threads that
 //! talk to the server and report back as [`Event`]s), and the window's layout.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -19,7 +19,7 @@ use agora_core::tools::{ApprovalRequest, Approver, ConnectorState, Decision, Hos
 use agora_core::update::{self, Release};
 use serde_json::Value;
 
-use crate::{markdown, theme};
+use crate::{account, markdown, theme};
 
 /// What worker threads report to the window.
 pub enum Event {
@@ -69,6 +69,41 @@ pub enum Event {
     Attached(Vec<Result<Attachment, String>>),
     /// File changes were undone (a line per file).
     Undone(Result<Vec<String>, String>),
+    /// The open chat again from the server (after an answer, a branch, a waiting call).
+    Refreshed(String, Result<ChatDetail, String>),
+    /// The chats with a tool call waiting for the person.
+    Waiting(Vec<String>),
+    /// What the composer offers besides the models: connected knowledge sources, tools of
+    /// services, cloud environments (and the default one).
+    Extras {
+        sources: Vec<String>,
+        mcp: Vec<String>,
+        envs: Vec<(String, String)>,
+        default_env: String,
+    },
+    /// A picture of a message, downloaded.
+    Image(String, Result<Vec<u8>, String>),
+    /// A page of the account window: what it shows.
+    Account(account::Page, Result<Value, String>),
+    /// A change made in the account window; then the page loads again.
+    AccountDone(account::Page, Result<Value, String>),
+    /// The chat changed on the server (renamed, pinned, moved, instructions).
+    ChatUpdated(Result<agora_core::api::Chat, String>),
+}
+
+/// How a picture of a message is doing.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Picture {
+    Loading,
+    Ready(String),
+    Failed(String),
+}
+
+/// What the answer stream is for.
+enum Streamed {
+    Send(SendMessage),
+    /// the user message whose answer is written again
+    Regenerate(String, SendMessage),
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -107,6 +142,16 @@ pub struct OpenChat {
     pub streaming: Option<String>,
     pub loading: bool,
     pub error: Option<String>,
+    /// every message of the chat, all branches
+    pub tree: Vec<Message>,
+    /// the chat's own instructions
+    pub system_prompt: String,
+    pub project_id: Option<String>,
+    pub pinned: bool,
+    /// `/continue`: "continue" is sent whenever the answer stops, until then
+    pub continue_until: Option<String>,
+    /// `/schedule`: label, next, prompt
+    pub schedule: Option<Value>,
 }
 
 /// A tool call this computer ran (the side panel's activity list).
@@ -221,6 +266,36 @@ pub struct State {
     pub browser_headless: bool,
     pub side_open: bool,
     pub md: markdown::Cache,
+    /// which chats the list shows: "", "unread", "pinned", "scheduled", "waiting"
+    pub chat_filter: String,
+    /// chats with a tool call waiting for the person
+    pub waiting: HashSet<String>,
+    /// messages typed while an answer is written: sent together when it ends
+    pub queued: Vec<String>,
+    /// the answer was stopped: what is queued waits to be sent by hand
+    pub held: bool,
+    /// a sent message being edited (a new branch): its id and text
+    pub editing: Option<(String, String)>,
+    /// search the connected knowledge sources
+    pub knowledge: bool,
+    /// use the tools of the person's services
+    pub use_mcp: bool,
+    /// how hard a thinking model thinks; `None`: the model's default
+    pub effort: Option<String>,
+    /// the cloud environment the chat works in (empty: the default)
+    pub cloud_env: String,
+    pub sources: Vec<String>,
+    pub mcp_servers: Vec<String>,
+    /// cloud environments: id and name
+    pub cloud_envs: Vec<(String, String)>,
+    pub default_env: String,
+    /// the chat's instructions being edited
+    pub instructions: Option<String>,
+    /// a chat being renamed: id and title
+    pub rename: Option<(String, String)>,
+    pub pictures: HashMap<String, Picture>,
+    /// the account window (usage, projects, cloud environments, devices, tokens, services)
+    pub account: Option<account::Account>,
 }
 
 /// What the "New project" dialog holds.
@@ -268,6 +343,8 @@ pub struct App {
     client: Option<Client>,
     host: Arc<Host>,
     bridge: Option<Bridge>,
+    /// ends the background polling of the signed-in session
+    poll_stop: Arc<AtomicBool>,
     pub s: State,
 }
 
@@ -337,7 +414,28 @@ impl App {
             focus_input: true,
             ..Default::default()
         };
-        App { paths, cfg, tx, rx, ctx: ctx.clone(), client: None, host, bridge: None, s }
+        App { paths, cfg, tx, rx, ctx: ctx.clone(), client: None, host, bridge: None, poll_stop: Arc::new(AtomicBool::new(false)), s }
+    }
+
+    pub fn client_ref(&self) -> Option<&Client> {
+        self.client.as_ref()
+    }
+
+    pub fn ctx_ref(&self) -> &egui::Context {
+        &self.ctx
+    }
+
+    pub fn cfg_device_id(&self) -> String {
+        self.cfg.device_id.clone()
+    }
+
+    /// Sends an event to the window from any thread.
+    pub fn sender(&self) -> impl Fn(Event) + Send + 'static {
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        move |e| {
+            let _ = tx.send(e);
+            ctx.request_repaint();
+        }
     }
 
     /// Runs `work` on a thread; what it returns arrives as an event.
@@ -444,6 +542,8 @@ impl App {
         });
         self.load_projects();
         self.load_chats();
+        self.load_extras();
+        self.start_polling(client.clone());
         let (tx, ctx) = (Mutex::new(self.tx.clone()), self.ctx.clone());
         self.bridge = Some(Bridge::start(client.ws_url(), client.token().unwrap_or_default().to_string(), self.host.clone(), move |e| {
             let _ = tx.lock().expect("bridge events").send(Event::Bridge(e));
@@ -453,6 +553,7 @@ impl App {
 
     /// Forgets the sign-in on this computer; `on_server` also signs the device out there.
     pub fn sign_out(&mut self, on_server: bool, message: Option<String>) {
+        self.poll_stop.store(true, Ordering::SeqCst);
         self.bridge = None;
         self.host.shutdown();
         self.host.close_workspace();
@@ -485,6 +586,66 @@ impl App {
             side_open: true,
             ..Default::default()
         };
+    }
+
+    /// Every few seconds: which chats wait for the person; now and then the chat list again
+    /// (answers being written, unread ones).
+    fn start_polling(&mut self, client: Client) {
+        self.poll_stop.store(true, Ordering::SeqCst);
+        let stop = Arc::new(AtomicBool::new(false));
+        self.poll_stop = stop.clone();
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let mut tick = 0u32;
+            while !stop.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_secs(5));
+                if stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                if let Ok(chats) = client.waiting() {
+                    let _ = tx.send(Event::Waiting(chats));
+                    ctx.request_repaint();
+                }
+                tick += 1;
+            }
+            let _ = tick;
+        });
+    }
+
+    /// Knowledge sources, tools of services and cloud environments, for the composer.
+    pub fn load_extras(&mut self) {
+        let Some(client) = self.client.clone() else { return };
+        self.spawn(move || {
+            let connected = |path: &str| -> Vec<String> {
+                client
+                    .get::<Vec<Value>>(path)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|c| c["connected"].as_bool().unwrap_or(false))
+                    .map(|c| c["name"].as_str().unwrap_or_default().to_string())
+                    .collect()
+            };
+            let (sources, mcp) = (connected("/connectors"), connected("/mcp-servers"));
+            let cloud: Value = client.get("/cloud").unwrap_or_default();
+            let envs = cloud["envs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|e| (e["id"].as_str().unwrap_or_default().to_string(), e["name"].as_str().unwrap_or_default().to_string()))
+                .collect();
+            Event::Extras { sources, mcp, envs, default_env: cloud["defaultEnvId"].as_str().unwrap_or_default().to_string() }
+        });
+    }
+
+    /// Downloads a picture of a message (an attachment, a made image) once.
+    pub fn want_picture(&mut self, id: &str) {
+        if id.is_empty() || self.s.pictures.contains_key(id) {
+            return;
+        }
+        let Some(client) = self.client.clone() else { return };
+        self.s.pictures.insert(id.to_string(), Picture::Loading);
+        let id = id.to_string();
+        self.spawn(move || Event::Image(id.clone(), client.bytes(&format!("/attachments/{id}")).map_err(|e| e.to_string())));
     }
 
     // ---- chats ----
@@ -549,8 +710,12 @@ impl App {
     }
 
     pub fn new_chat(&mut self) {
-        self.s.chat = OpenChat::default();
+        let project = Some(self.s.project.clone()).filter(|p| !p.is_empty());
+        self.s.chat = OpenChat { project_id: project, ..Default::default() };
         self.s.input.clear();
+        self.s.editing = None;
+        self.s.queued.clear();
+        self.s.held = false;
         self.s.focus_input = true;
     }
 
@@ -561,8 +726,154 @@ impl App {
         self.s.md.clear();
         self.s.changed.clear();
         self.load_changed();
+        self.s.editing = None;
+        self.s.queued.clear();
+        self.s.held = false;
+        if let Some(c) = self.s.chats.iter_mut().find(|c| c.id == id) {
+            c.unread = false;
+        }
         let id = id.to_string();
-        self.spawn(move || Event::Chat(id.clone(), client.chat(&id).map_err(|e| e.to_string())));
+        self.spawn(move || {
+            let _ = client.mark_read(&id);
+            Event::Chat(id.clone(), client.chat(&id).map_err(|e| e.to_string()))
+        });
+    }
+
+    /// Loads the open chat again without leaving it.
+    pub fn refresh_chat(&mut self) {
+        let (Some(client), Some(id)) = (self.client.clone(), self.s.chat.id.clone()) else { return };
+        self.spawn(move || {
+            let _ = client.mark_read(&id);
+            Event::Refreshed(id.clone(), client.chat(&id).map_err(|e| e.to_string()))
+        });
+    }
+
+    /// Changes the open chat on the server (`title`, `pinned`, `systemPrompt`, `projectId`, …).
+    pub fn update_chat(&mut self, id: &str, patch: Value) {
+        let Some(client) = self.client.clone() else { return };
+        let id = id.to_string();
+        self.spawn(move || Event::ChatUpdated(client.update_chat(&id, &patch).map_err(|e| e.to_string())));
+    }
+
+    /// Merges `settings` into the open chat's settings on the server.
+    fn patch_settings(&mut self, settings: Value) {
+        if let Some(id) = self.s.chat.id.clone() {
+            self.update_chat(&id, serde_json::json!({ "settings": settings }));
+        }
+    }
+
+    /// What the composer's switches say, as a chat's settings.
+    fn chat_settings(&self) -> Value {
+        let mut v = serde_json::json!({ "webSearch": self.s.web, "knowledge": self.s.knowledge, "mcp": self.s.use_mcp, "cloud": self.s.use_cloud });
+        if let Some(e) = &self.s.effort {
+            v["effort"] = Value::String(e.clone());
+        }
+        if !self.s.cloud_env.is_empty() {
+            v["cloudEnv"] = Value::String(self.s.cloud_env.clone());
+        }
+        v
+    }
+
+    /// The switches changed: the chat remembers them.
+    pub fn switches_changed(&mut self) {
+        let mut v = self.chat_settings();
+        if self.s.effort.is_none() {
+            v["effort"] = Value::Null;
+        }
+        self.patch_settings(v);
+    }
+
+    pub fn toggle_pin(&mut self, id: &str) {
+        let pinned = self.s.chats.iter().find(|c| c.id == id).map(|c| c.pinned).unwrap_or(self.s.chat.pinned);
+        if let Some(c) = self.s.chats.iter_mut().find(|c| c.id == id) {
+            c.pinned = !pinned;
+        }
+        self.update_chat(id, serde_json::json!({ "pinned": !pinned }));
+    }
+
+    /// Moves the open chat into a project (`None`: out of it).
+    pub fn set_chat_project(&mut self, project: Option<String>) {
+        match self.s.chat.id.clone() {
+            Some(id) => self.update_chat(&id, serde_json::json!({ "projectId": project })),
+            None => self.choose_project(project.as_deref().unwrap_or_default()),
+        }
+        self.s.chat.project_id = project;
+    }
+
+    /// The siblings of a message (made by editing or writing again), oldest first.
+    pub fn siblings(&self, m: &Message) -> Vec<String> {
+        let mut out: Vec<&Message> = self.s.chat.tree.iter().filter(|x| x.parent_id == m.parent_id && x.role == m.role).collect();
+        out.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        out.into_iter().map(|x| x.id.clone()).collect()
+    }
+
+    /// Shows another branch: the newest answer below `id`.
+    pub fn show_branch(&mut self, id: &str) {
+        if self.s.chat.streaming.is_some() {
+            return;
+        }
+        let mut leaf = id.to_string();
+        loop {
+            let next = self.s.chat.tree.iter().filter(|m| m.parent_id.as_deref() == Some(leaf.as_str())).max_by(|a, b| a.created_at.cmp(&b.created_at));
+            match next {
+                Some(m) => leaf = m.id.clone(),
+                None => break,
+            }
+        }
+        self.s.chat.messages = branch_to(&self.s.chat.tree, Some(&leaf));
+        self.load_changed();
+        if let Some(chat) = self.s.chat.id.clone() {
+            self.update_chat(&chat, serde_json::json!({ "leafId": leaf }));
+        }
+    }
+
+    /// Writes an answer again (a new branch beside it).
+    pub fn regenerate(&mut self, answer: &str) {
+        let Some(parent) = self.s.chat.messages.iter().find(|m| m.id == answer).and_then(|m| m.parent_id.clone()) else { return };
+        if self.s.chat.streaming.is_some() || self.s.chat.loading {
+            return;
+        }
+        let msg = self.message_options(String::new(), None, None);
+        self.start_stream(Streamed::Regenerate(parent, msg));
+    }
+
+    /// Sends an edited message: a new branch beside the old one.
+    pub fn send_edit(&mut self) {
+        let Some((id, text)) = self.s.editing.take() else { return };
+        if text.trim().is_empty() || self.s.chat.streaming.is_some() {
+            return;
+        }
+        let parent = self.s.chat.messages.iter().find(|m| m.id == id).and_then(|m| m.parent_id.clone());
+        self.post_with(text.trim().to_string(), None, Some(parent));
+    }
+
+    /// Allows or declines a call of a server-side tool that waits for the person.
+    pub fn decide_server(&mut self, call: &str, allow: bool) {
+        let Some(client) = self.client.clone() else { return };
+        let call = call.to_string();
+        self.spawn(move || match client.decide(&call, allow) {
+            Ok(()) => Event::Waiting(client.waiting().unwrap_or_default()),
+            Err(e) => Event::Notice(e.to_string()),
+        });
+    }
+
+    /// The open chat as Markdown, saved where the person says.
+    pub fn export_chat(&mut self) {
+        let title = if self.s.chat.title.is_empty() { "Chat".to_string() } else { self.s.chat.title.clone() };
+        let mut out = format!("# {title}\n\n");
+        for m in &self.s.chat.messages {
+            let who = if m.role == "user" { "You".to_string() } else { m.model_name.clone().unwrap_or_else(|| "Assistant".into()) };
+            out.push_str(&format!("## {who}\n\n{}\n\n", m.content.trim_end()));
+        }
+        let name: String =
+            title.chars().map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' { c } else { '_' }).collect::<String>().trim().to_string() + ".md";
+        self.spawn(move || match rfd::FileDialog::new().set_title("Save the chat").set_file_name(&name).add_filter("Markdown", &["md"]).save_file() {
+            Some(path) => match std::fs::write(&path, out) {
+                Ok(()) => Event::Notice(format!("Saved to {}.", path.display())),
+                Err(e) => Event::Notice(format!("{}: {e}", path.display())),
+            },
+            None => Event::Notice(String::new()),
+        });
     }
 
     /// Finds out which answers of the open chat changed files (for "Undo").
@@ -659,6 +970,71 @@ impl App {
                 Some(message) => self.ask_undo(&message),
                 None => self.s.notice = Some("No file changes of this chat are kept for undoing.".into()),
             },
+            "rename" => match (self.s.chat.id.clone(), args.trim()) {
+                (Some(id), t) if !t.is_empty() => {
+                    self.s.chat.title = t.to_string();
+                    self.update_chat(&id, serde_json::json!({ "title": t }));
+                }
+                (Some(id), _) => self.s.rename = Some((id, self.s.chat.title.clone())),
+                (None, _) => self.s.notice = Some("Start the chat first.".into()),
+            },
+            "retry" => match self.s.chat.messages.last().filter(|m| m.role == "assistant").map(|m| m.id.clone()) {
+                Some(id) if self.s.chat.streaming.is_none() => self.regenerate(&id),
+                _ => self.s.notice = Some("There is no answer to write again.".into()),
+            },
+            "stop" => {
+                if self.s.chat.streaming.is_some() {
+                    self.stop();
+                } else {
+                    self.s.notice = Some("Nothing is being written.".into());
+                }
+            }
+            "web" => {
+                self.s.web = !matches!(args.trim().to_lowercase().as_str(), "off" | "no" | "0");
+                self.switches_changed();
+                self.s.notice = Some(format!("Web search is {}.", if self.s.web { "on" } else { "off" }));
+            }
+            "effort" => {
+                let e = args.trim().to_lowercase();
+                self.s.effort = EFFORTS.contains(&e.as_str()).then_some(e);
+                self.switches_changed();
+                self.s.notice = Some(match &self.s.effort {
+                    Some(e) => format!("Thinking effort: {e}."),
+                    None => "Thinking effort: the model's default.".into(),
+                });
+            }
+            "project" => {
+                let q = args.trim().to_lowercase();
+                if q == "none" || q == "no" {
+                    self.set_chat_project(None);
+                } else {
+                    let found = self
+                        .s
+                        .projects
+                        .iter()
+                        .find(|p| p.name.to_lowercase() == q)
+                        .or_else(|| self.s.projects.iter().find(|p| !q.is_empty() && p.name.to_lowercase().contains(&q)))
+                        .map(|p| (p.id.clone(), p.name.clone()));
+                    match found {
+                        Some((id, name)) => {
+                            self.set_chat_project(Some(id));
+                            self.s.notice = Some(format!("The chat is in the project {name} now."));
+                        }
+                        None => self.s.notice = Some(format!("No project matches “{}”.", args.trim())),
+                    }
+                }
+            }
+            "continue" => self.set_continue(args),
+            "schedule" => self.set_schedule(args),
+            "instructions" => self.s.instructions = Some(self.s.chat.system_prompt.clone()),
+            "export" => self.export_chat(),
+            "pin" => match self.s.chat.id.clone() {
+                Some(id) => {
+                    self.s.chat.pinned = !self.s.chat.pinned;
+                    self.toggle_pin(&id);
+                }
+                None => self.s.notice = Some("Start the chat first.".into()),
+            },
             "model" => {
                 let wanted = args.to_lowercase();
                 let found =
@@ -681,28 +1057,79 @@ impl App {
 
     pub fn send(&mut self) {
         let content = self.s.input.trim_end().to_string();
-        if self.s.chat.streaming.is_some() || self.s.chat.loading {
+        if self.s.chat.loading {
             return;
         }
         // a slash command: the app acts, or the command's prompt is sent
         if let Some((name, args)) = commands::parse(content.trim()) {
             self.load_commands();
             if let Some(cmd) = self.s.commands.iter().find(|c| c.name == name).cloned() {
-                self.s.input.clear();
                 match cmd.prompt {
-                    Some(prompt) => self.post(commands::expand(&prompt, args), None),
-                    None => self.act(&name, args),
+                    Some(_) if self.s.chat.streaming.is_some() => {}
+                    Some(prompt) => {
+                        self.s.input.clear();
+                        self.post(commands::expand(&prompt, args), None);
+                        return;
+                    }
+                    None => {
+                        self.s.input.clear();
+                        self.act(&name, args);
+                        return;
+                    }
                 }
-                return;
             }
         }
+        // while an answer is written: sent together when it ends
+        if self.s.chat.streaming.is_some() {
+            if !content.trim().is_empty() {
+                self.s.queued.push(content);
+                self.s.input.clear();
+            }
+            return;
+        }
         self.s.input.clear();
+        if !self.s.queued.is_empty() {
+            self.send_queued(Some(content));
+            return;
+        }
         self.post(content, None);
+    }
+
+    /// Sends what is queued (and `more`) as one message.
+    pub fn send_queued(&mut self, more: Option<String>) {
+        let mut all = std::mem::take(&mut self.s.queued);
+        all.extend(more);
+        self.s.held = false;
+        let text = all.into_iter().filter(|t| !t.trim().is_empty()).collect::<Vec<_>>().join("\n\n");
+        if !text.is_empty() || !self.s.attachments.is_empty() {
+            self.post(text, None);
+        }
+    }
+
+    /// The options of the next message: model, switches, the tools of this computer.
+    fn message_options(&mut self, content: String, command: Option<String>, parent: Option<Option<String>>) -> SendMessage {
+        let model = self.current_model().cloned();
+        SendMessage {
+            content,
+            parent_id: parent.unwrap_or_else(|| self.s.chat.messages.iter().rev().find(|m| m.role == "assistant").map(|m| m.id.clone())),
+            model_id: Some(self.s.model.clone()),
+            web_search: self.s.web && model.as_ref().is_some_and(|m| m.web_search),
+            knowledge: self.s.knowledge && !self.s.sources.is_empty(),
+            mcp: self.s.use_mcp && !self.s.mcp_servers.is_empty() && model.as_ref().is_none_or(|m| m.tools),
+            effort: self.s.effort.clone().filter(|_| model.as_ref().is_some_and(|m| m.reasoning)),
+            desktop: if command.is_some() { None } else { self.wanted() },
+            attachments: if command.is_some() { vec![] } else { std::mem::take(&mut self.s.attachments) },
+            command,
+        }
     }
 
     /// Sends `content` in the open chat (`command`: what the server does instead of answering).
     fn post(&mut self, content: String, command: Option<String>) {
-        let Some(client) = self.client.clone() else { return };
+        self.post_with(content, command, None);
+    }
+
+    /// … below `parent` (`Some(None)`: as the chat's first message), not the last answer.
+    fn post_with(&mut self, content: String, command: Option<String>, parent: Option<Option<String>>) {
         if (content.trim().is_empty() && self.s.attachments.is_empty()) || self.s.chat.streaming.is_some() || self.s.chat.loading {
             return;
         }
@@ -710,31 +1137,30 @@ impl App {
             self.s.notice = Some("Choose a model first.".into());
             return;
         }
-        let web = self.s.web && self.current_model().is_some_and(|m| m.web_search);
-        let msg = SendMessage {
-            content,
-            parent_id: self.s.chat.messages.iter().rev().find(|m| m.role == "assistant").map(|m| m.id.clone()),
-            model_id: Some(self.s.model.clone()),
-            web_search: web,
-            knowledge: false,
-            desktop: if command.is_some() { None } else { self.wanted() },
-            attachments: if command.is_some() { vec![] } else { std::mem::take(&mut self.s.attachments) },
-            command,
-        };
+        let msg = self.message_options(content, command, parent);
+        self.start_stream(Streamed::Send(msg));
+    }
+
+    fn start_stream(&mut self, what: Streamed) {
+        let Some(client) = self.client.clone() else { return };
         self.s.chat.error = None;
         // shown until the server's `start` event replaces it
         self.s.chat.streaming = Some(String::new());
         let chat_id = self.s.chat.id.clone();
-        let project = self.s.project.clone();
+        let project = self.s.chat.project_id.clone().unwrap_or_default();
+        let (instructions, settings) = (self.s.chat.system_prompt.clone(), self.chat_settings());
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         std::thread::spawn(move || {
             let send = |e: Event| {
                 let _ = tx.send(e);
                 ctx.request_repaint();
             };
+            let model = match &what {
+                Streamed::Send(m) | Streamed::Regenerate(_, m) => m.model_id.clone(),
+            };
             let chat = match chat_id {
                 Some(id) => id,
-                None => match client.create_chat(msg.model_id.as_deref(), Some(&project)) {
+                None => match client.create_chat_with(model.as_deref(), Some(&project), Some(&instructions), &settings) {
                     Ok(c) => {
                         send(Event::ChatCreated(c.id.clone()));
                         c.id
@@ -742,15 +1168,114 @@ impl App {
                     Err(e) => return send(Event::StreamEnded { chat: String::new(), error: Some(e.to_string()) }),
                 },
             };
-            let result = client.send(&chat, &msg, |ev| {
+            let on_event = |ev: &Value| {
                 send(Event::Stream { chat: chat.clone(), event: ev.clone() });
                 true
-            });
+            };
+            let result = match &what {
+                Streamed::Send(msg) => client.send(&chat, msg, on_event),
+                Streamed::Regenerate(parent, msg) => client.regenerate(&chat, parent, msg, on_event),
+            };
             send(Event::StreamEnded { chat, error: result.err().map(|e| e.to_string()) });
         });
     }
 
+    /// `/continue 5h`: "continue" is sent whenever the answer stops, until then; `off` ends it.
+    fn set_continue(&mut self, args: &str) {
+        let Some(id) = self.s.chat.id.clone() else {
+            self.s.notice = Some("Start the chat first.".into());
+            return;
+        };
+        let a = args.trim().to_lowercase();
+        let until = if matches!(a.as_str(), "off" | "stop" | "no" | "0") {
+            None
+        } else {
+            match parse_duration(&a) {
+                Some(d) => Some((chrono::Utc::now() + d).to_rfc3339()),
+                None => {
+                    self.s.notice = Some("Give a time up to 48h, e.g. /continue 5h or /continue 60m.".into());
+                    return;
+                }
+            }
+        };
+        self.update_chat(&id, serde_json::json!({ "settings": { "continueUntil": until } }));
+        self.s.notice = Some(match &until {
+            Some(t) => format!("Sends “continue” whenever the answer stops, until {}.", clock(t)),
+            None => "/continue is off.".into(),
+        });
+        self.s.chat.continue_until = until.clone();
+        if until.is_some() && self.s.chat.streaming.is_none() && self.s.chat.messages.last().is_some_and(|m| m.role == "assistant") {
+            self.post("continue".into(), None);
+        }
+    }
+
+    /// `/schedule daily 08:00 …`: the server sends the prompt in this chat on a schedule.
+    fn set_schedule(&mut self, args: &str) {
+        let Some(client) = self.client.clone() else { return };
+        let word = args.trim().to_lowercase();
+        let chat = self.s.chat.id.clone();
+        if word.is_empty() {
+            self.s.notice = Some(match &self.s.chat.schedule {
+                Some(s) => format!(
+                    "{}, next {}: “{}”",
+                    s["label"].as_str().unwrap_or_default(),
+                    clock(s["next"].as_str().unwrap_or_default()),
+                    s["prompt"].as_str().unwrap_or_default()
+                ),
+                None => "Say when and what, e.g. /schedule daily 08:00 Summarize the news".into(),
+            });
+            return;
+        }
+        if matches!(word.as_str(), "off" | "stop" | "remove" | "delete" | "no") {
+            let Some(chat) = chat.filter(|_| self.s.chat.schedule.is_some()) else {
+                self.s.notice = Some("This chat has no schedule.".into());
+                return;
+            };
+            self.s.chat.schedule = None;
+            self.spawn(move || match client.delete_schedule(&chat) {
+                Ok(()) => Event::Notice("The schedule is removed.".into()),
+                Err(e) => Event::Notice(e.to_string()),
+            });
+            return;
+        }
+        if matches!(word.as_str(), "run" | "now") {
+            match self.s.chat.schedule.as_ref().and_then(|s| s["prompt"].as_str()).map(String::from) {
+                Some(prompt) => self.post(prompt, None),
+                None => self.s.notice = Some("This chat has no schedule.".into()),
+            }
+            return;
+        }
+        let text = args.trim().to_string();
+        let tz = iana_time_zone();
+        let (model, project, instructions, settings) =
+            (Some(self.s.model.clone()), self.s.chat.project_id.clone().unwrap_or_default(), self.s.chat.system_prompt.clone(), self.chat_settings());
+        let empty = self.s.chat.messages.is_empty();
+        self.spawn(move || {
+            let id = match chat {
+                Some(id) => id,
+                None => match client.create_chat_with(model.as_deref(), Some(&project), Some(&instructions), &settings) {
+                    Ok(c) => c.id,
+                    Err(e) => return Event::Notice(e.to_string()),
+                },
+            };
+            match client.set_schedule(&id, &text, &tz) {
+                Ok(s) => {
+                    if empty {
+                        let t: String = s["prompt"].as_str().unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ").chars().take(60).collect();
+                        let _ = client.update_chat(&id, &serde_json::json!({ "title": t }));
+                    }
+                    let _ = s;
+                    Event::Refreshed(id.clone(), client.chat(&id).map_err(|e| e.to_string()))
+                }
+                Err(e) => Event::Notice(e.to_string()),
+            }
+        });
+    }
+
     pub fn stop(&mut self) {
+        if !self.s.queued.is_empty() {
+            self.s.held = true;
+        }
         let (Some(client), Some(id)) = (self.client.clone(), self.s.chat.streaming.clone().filter(|id| !id.is_empty())) else { return };
         std::thread::spawn(move || {
             let _ = client.stop(&id);
@@ -894,11 +1419,7 @@ impl App {
     pub fn install_update(&mut self) {
         let UpdateState::Available(release) = self.s.update.clone() else { return };
         self.s.update = UpdateState::Downloading(0, release.zip.as_ref().map_or(0, |z| z.size));
-        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
-        let send = move |e| {
-            let _ = tx.send(e);
-            ctx.request_repaint();
-        };
+        let send = self.sender();
         std::thread::spawn(move || {
             let mut last = 0;
             let result = update::install(&release, |done, size| {
@@ -1023,7 +1544,16 @@ impl App {
                         if let Some(m) = detail.chat.model_id.clone().filter(|m| self.s.models.iter().any(|x| &x.id == m)) {
                             self.s.model = m;
                         }
-                        self.s.chat.messages = branch(&detail);
+                        // the chat's switches
+                        let st = &detail.chat.settings;
+                        let flag = |k: &str, d: bool| st[k].as_bool().unwrap_or(d);
+                        self.s.web = flag("webSearch", self.s.web);
+                        self.s.knowledge = flag("knowledge", self.s.knowledge);
+                        self.s.use_mcp = flag("mcp", self.s.use_mcp);
+                        self.s.use_cloud = flag("cloud", self.s.use_cloud);
+                        self.s.effort = st["effort"].as_str().map(String::from);
+                        self.s.cloud_env = st["cloudEnv"].as_str().unwrap_or_default().to_string();
+                        self.take_detail(&detail);
                         if let Some(live) = self.s.chat.messages.last().filter(|m| detail.live.contains(&m.id)).map(|m| m.id.clone()) {
                             self.follow(id, live);
                         }
@@ -1031,6 +1561,103 @@ impl App {
                     Err(e) => self.s.chat.error = Some(e),
                 }
             }
+            Event::Refreshed(id, result) => {
+                // a chat made by /schedule before anything was sent in it
+                if self.s.chat.id.is_none() && self.s.chat.messages.is_empty() && self.s.chat.streaming.is_none() {
+                    self.s.chat.id = Some(id.clone());
+                    self.load_chats();
+                }
+                if self.s.chat.id.as_deref() != Some(&id) {
+                    return;
+                }
+                match result {
+                    Ok(detail) => {
+                        if self.s.chat.streaming.is_some() {
+                            // the stream shows the branch; only the other branches are new
+                            self.s.chat.tree = detail.messages.clone();
+                            return;
+                        }
+                        self.take_detail(&detail);
+                        if let Some(live) = self.s.chat.messages.last().filter(|m| detail.live.contains(&m.id)).map(|m| m.id.clone()) {
+                            self.follow(id, live);
+                        }
+                    }
+                    Err(e) => self.s.notice = Some(e),
+                }
+            }
+            Event::Waiting(chats) => {
+                let now: HashSet<String> = chats.into_iter().collect();
+                let focused = self.ctx.input(|i| i.focused);
+                let fresh: Vec<String> = now.difference(&self.s.waiting).cloned().collect();
+                for c in &fresh {
+                    if self.s.chat.id.as_deref() == Some(c.as_str()) && focused {
+                        continue;
+                    }
+                    let title = self.s.chats.iter().find(|x| &x.id == c).map(|x| x.title.clone()).unwrap_or_else(|| "A chat".into());
+                    self.s.notice = Some(format!("“{title}” waits for you to allow a tool call."));
+                    self.ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
+                }
+                let open = self.s.chat.id.clone().unwrap_or_default();
+                let changed_here = now.contains(&open) != self.s.waiting.contains(&open);
+                self.s.waiting = now;
+                // the open chat's call shows its buttons (a stream shows them by itself)
+                if changed_here && self.s.chat.streaming.is_none() {
+                    self.refresh_chat();
+                }
+                // /continue or a schedule: the server starts answers by itself
+                let auto =
+                    self.s.chat.schedule.is_some() || self.s.chat.continue_until.as_deref().is_some_and(|t| t > chrono::Utc::now().to_rfc3339().as_str());
+                if auto && self.s.chat.streaming.is_none() && !self.s.chat.loading {
+                    self.refresh_chat();
+                    self.load_chats();
+                }
+            }
+            Event::Extras { sources, mcp, envs, default_env } => {
+                self.s.sources = sources;
+                self.s.mcp_servers = mcp;
+                self.s.cloud_envs = envs;
+                self.s.default_env = default_env;
+            }
+            Event::Image(id, result) => {
+                let picture = match result {
+                    Ok(bytes) => {
+                        let uri = format!("bytes://attachment/{id}");
+                        self.ctx.include_bytes(uri.clone(), bytes);
+                        Picture::Ready(uri)
+                    }
+                    Err(e) => Picture::Failed(e),
+                };
+                self.s.pictures.insert(id, picture);
+            }
+            Event::Account(page, result) => {
+                if let Some(a) = self.s.account.as_mut() {
+                    a.loaded(page, result);
+                }
+            }
+            Event::AccountDone(page, result) => {
+                if let Some(a) = self.s.account.as_mut() {
+                    a.busy = false;
+                    match result {
+                        Ok(v) => a.made = v["token"].as_str().map(String::from).or(a.made.take()),
+                        Err(e) => a.error = Some(e),
+                    }
+                }
+                self.load_account(page);
+                if matches!(page, account::Page::Projects | account::Page::Cloud | account::Page::Services) {
+                    self.load_projects();
+                    self.load_extras();
+                }
+            }
+            Event::ChatUpdated(Ok(chat)) => {
+                if self.s.chat.id.as_deref() == Some(&chat.id) {
+                    self.s.chat.title = chat.title.clone();
+                    self.s.chat.pinned = chat.pinned;
+                    self.s.chat.system_prompt = chat.system_prompt.clone().unwrap_or_default();
+                    self.s.chat.project_id = chat.project_id.clone();
+                }
+                self.load_chats();
+            }
+            Event::ChatUpdated(Err(e)) => self.s.notice = Some(e),
             Event::ChatCreated(id) => {
                 if self.s.chat.id.is_none() {
                     self.s.chat.id = Some(id);
@@ -1044,8 +1671,19 @@ impl App {
             Event::StreamEnded { chat, error } => {
                 if chat.is_empty() || self.s.chat.id.as_deref() == Some(&chat) {
                     self.s.chat.streaming = None;
+                    let failed = error.is_some();
                     if let Some(e) = error {
                         self.s.chat.error = Some(e);
+                    }
+                    if !self.ctx.input(|i| i.focused) {
+                        self.ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
+                    }
+                    if !chat.is_empty() {
+                        // the other branches, and what the server finished the answer with
+                        self.refresh_chat();
+                    }
+                    if !self.s.queued.is_empty() && !self.s.held && !failed {
+                        self.send_queued(None);
                     }
                 }
                 self.load_chats();
@@ -1095,7 +1733,7 @@ impl App {
                 }
             }
             Event::Container(Err(e)) => self.s.container = Container::Failed(e),
-            Event::Notice(text) => self.s.notice = Some(text),
+            Event::Notice(text) => self.s.notice = Some(text).filter(|t| !t.is_empty()),
             Event::UpdateChecked(asked, result) => {
                 // a download already going on stays as it is
                 if matches!(self.s.update, UpdateState::Downloading(..) | UpdateState::Installed(..)) {
@@ -1218,9 +1856,18 @@ impl App {
         match ev["type"].as_str().unwrap_or_default() {
             "start" => {
                 for m in [message(&ev["userMessage"]), message(&ev["assistantMessage"])].into_iter().flatten() {
+                    if m.role == "assistant" {
+                        chat.streaming = Some(m.id.clone());
+                    }
                     if !chat.messages.iter().any(|x| x.id == m.id) {
-                        if m.role == "assistant" {
-                            chat.streaming = Some(m.id.clone());
+                        // a new branch (an edit, an answer written again): what follows its parent goes
+                        let keep = match &m.parent_id {
+                            Some(p) => chat.messages.iter().position(|x| &x.id == p).map_or(chat.messages.len(), |i| i + 1),
+                            None => 0,
+                        };
+                        chat.messages.truncate(keep);
+                        if !chat.tree.iter().any(|x| x.id == m.id) {
+                            chat.tree.push(m.clone());
                         }
                         chat.messages.push(m);
                     }
@@ -1269,6 +1916,19 @@ impl App {
         }
     }
 
+    /// Shows a chat as the server has it: all branches, the one shown, its settings.
+    fn take_detail(&mut self, detail: &ChatDetail) {
+        let c = &detail.chat;
+        self.s.chat.title = c.title.clone();
+        self.s.chat.tree = detail.messages.clone();
+        self.s.chat.messages = branch(detail);
+        self.s.chat.system_prompt = c.system_prompt.clone().unwrap_or_default();
+        self.s.chat.project_id = c.project_id.clone();
+        self.s.chat.pinned = c.pinned;
+        self.s.chat.continue_until = c.settings["continueUntil"].as_str().map(String::from);
+        self.s.chat.schedule = Some(c.settings["schedule"].clone()).filter(|s| s.is_object());
+    }
+
     pub fn decide(&mut self, decision: Decision) {
         if let Some((_, reply)) = self.s.approvals.pop_front() {
             let _ = reply.send(decision);
@@ -1282,18 +1942,58 @@ impl App {
 
 /// The messages from the start of the chat to the branch being shown.
 fn branch(detail: &ChatDetail) -> Vec<Message> {
-    let by_id = |id: &str| detail.messages.iter().find(|m| m.id == id);
-    let mut at = detail.chat.leaf_id.as_deref().and_then(by_id).or(detail.messages.last());
+    branch_to(&detail.messages, detail.chat.leaf_id.as_deref())
+}
+
+/// The messages from the start of the chat to `leaf` (else the last one).
+fn branch_to(messages: &[Message], leaf: Option<&str>) -> Vec<Message> {
+    let by_id = |id: &str| messages.iter().find(|m| m.id == id);
+    let mut at = leaf.and_then(by_id).or(messages.last());
     let mut path = Vec::new();
     while let Some(m) = at {
         path.push(m.clone());
-        if path.len() > detail.messages.len() {
+        if path.len() > messages.len() {
             break;
         }
         at = m.parent_id.as_deref().and_then(by_id);
     }
     path.reverse();
     path
+}
+
+/// The efforts a thinking model can be asked for.
+pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+/// `5h`, `90m`, `1.5h`, `45` (minutes); at most two days.
+pub fn parse_duration(s: &str) -> Option<chrono::Duration> {
+    let s = s.trim().to_lowercase().replace(',', ".");
+    let split = s.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(s.len());
+    let (n, unit) = s.split_at(split);
+    let n: f64 = n.parse().ok()?;
+    let unit = unit.trim();
+    let minutes = match unit {
+        "" | "m" | "min" | "mins" | "minute" | "minutes" => n,
+        "h" | "hr" | "hrs" | "hour" | "hours" => n * 60.0,
+        _ => return None,
+    };
+    let ms = (minutes * 60_000.0) as i64;
+    (ms > 0 && ms <= 48 * 3_600_000).then(|| chrono::Duration::milliseconds(ms))
+}
+
+/// A time today (`14:05`) or another day (`Tue 14:05`), in this computer's time zone.
+pub fn clock(iso: &str) -> String {
+    match chrono::DateTime::parse_from_rfc3339(iso) {
+        Ok(t) => {
+            let t = t.with_timezone(&chrono::Local);
+            if t.date_naive() == chrono::Local::now().date_naive() { t.format("%H:%M").to_string() } else { t.format("%a %H:%M").to_string() }
+        }
+        Err(_) => iso.to_string(),
+    }
+}
+
+/// This computer's time zone (`Europe/Zurich`), for schedules.
+fn iana_time_zone() -> String {
+    iana_time_zone::get_timezone().unwrap_or_else(|_| "UTC".into())
 }
 
 /// One line about a call: the command, the file, the page.
@@ -1357,6 +2057,8 @@ impl eframe::App for App {
         }
         egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::surface(&visuals))).show(ui, |ui| self.chat_ui(ui));
         self.dialogs_ui(ui);
+        let ctx = ui.ctx().clone();
+        self.account_window(&ctx);
     }
 }
 

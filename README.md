@@ -50,6 +50,21 @@ For longer work on code:
 - **Everything about a task in one call.** `collect_files` gives the model the project's
   layout, its files ranked by how much they have to do with the task, and the content of the
   most relevant ones, instead of a round of listing, searching and reading.
+- **Everything of a chat the web app has.** Versions: edit a sent message or write an answer
+  again, and go between the versions with ‹ › under them. The chat's own instructions, its
+  project, pin, rename, save as Markdown (the ⋯ menu above it). Switches for knowledge sources,
+  the tools of your services, thinking effort and the cloud environment, remembered per chat.
+  Tools of services that wait for you are allowed or declined in the answer. Pictures of
+  messages are shown. Messages typed while an answer is written are queued and sent when it
+  ends. `/continue 5h`, `/schedule daily 08:00 …`, `/retry`, `/stop`, `/rename`, `/web`,
+  `/effort`, `/project`, `/pin`, `/export`. The chat list marks unread chats, answers being
+  written and chats waiting for you, and filters by them; the window asks for attention when
+  an answer ends in the background or a chat waits.
+- **Your account** (the person button below the chats): the month's usage against the budget,
+  projects (instructions, files, delete), cloud environments (start, stop, restart, keep
+  running, make default, create), services and knowledge sources to connect (token or OAuth
+  in the browser), devices signed in, and API tokens. Sharing, a cloud environment's files and
+  terminal, and administration stay in the web app.
 - **Sub-agents and long sessions** happen on the server: a model can hand parts of the work to
   sub-agents, reads run at the same time, and a conversation that outgrows the model's context
   is summarized and continues.

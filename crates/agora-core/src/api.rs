@@ -52,6 +52,8 @@ pub struct Me {
     pub web_search: bool,
     pub default_model_id: Option<String>,
     pub desktop: bool,
+    /// a chat may have instructions of its own
+    pub allow_user_system_prompt: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
@@ -65,6 +67,9 @@ pub struct Model {
     pub web_search: bool,
     /// reads images and PDFs
     pub vision: bool,
+    /// thinks before answering: how hard can be chosen
+    pub reasoning: bool,
+    pub description: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
@@ -78,6 +83,12 @@ pub struct ChatSummary {
     pub project_id: Option<String>,
     /// the project's name
     pub project: Option<String>,
+    /// an answer is being written in it
+    pub answering: bool,
+    /// it has an answer the person hasn't seen
+    pub unread: bool,
+    /// the server sends a prompt in it on a schedule
+    pub schedule: Option<Value>,
 }
 
 /// Chats that belong together on the server, with instructions and files the model gets.
@@ -100,6 +111,10 @@ pub struct Chat {
     pub model_id: Option<String>,
     pub leaf_id: Option<String>,
     pub settings: Value,
+    /// the chat's own instructions
+    pub system_prompt: Option<String>,
+    pub project_id: Option<String>,
+    pub pinned: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
@@ -121,6 +136,7 @@ pub struct Message {
     pub output_tokens: i64,
     pub cost_usd: f64,
     pub duration_ms: Option<i64>,
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -159,6 +175,11 @@ pub struct SendMessage {
     pub model_id: Option<String>,
     pub web_search: bool,
     pub knowledge: bool,
+    /// the tools of the person's services (MCP servers)
+    pub mcp: bool,
+    /// how hard a thinking model thinks: low … max
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub desktop: Option<Wanted>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -323,8 +344,18 @@ impl Client {
         self.json("PATCH", path, Some(body))
     }
 
+    pub fn put<T: DeserializeOwned>(&self, path: &str, body: &Value) -> ApiResult<T> {
+        self.json("PUT", path, Some(body))
+    }
+
     pub fn delete(&self, path: &str) -> ApiResult<()> {
         self.request(&self.agent, "DELETE", path, None).map(|_| ())
+    }
+
+    /// The bytes of a download (an attachment, a file), signed in.
+    pub fn bytes(&self, path: &str) -> ApiResult<Vec<u8>> {
+        let mut res = self.request(&self.agent, "GET", path, None)?;
+        res.body_mut().with_config().limit(64 * 1024 * 1024).read_to_vec().map_err(|e| transport(&self.server, e))
     }
 
     // ---- signing in ----
@@ -406,11 +437,57 @@ impl Client {
     }
 
     pub fn create_chat(&self, model_id: Option<&str>, project: Option<&str>) -> ApiResult<Chat> {
-        self.post("/chats", &json!({ "modelId": model_id, "projectId": project.filter(|p| !p.is_empty()) }))
+        self.create_chat_with(model_id, project, None, &json!({}))
+    }
+
+    /// A new chat with its own instructions and settings (`webSearch`, `knowledge`, `mcp`,
+    /// `cloud`, `effort`, `cloudEnv`).
+    pub fn create_chat_with(&self, model_id: Option<&str>, project: Option<&str>, system_prompt: Option<&str>, settings: &Value) -> ApiResult<Chat> {
+        self.post(
+            "/chats",
+            &json!({
+                "modelId": model_id,
+                "projectId": project.filter(|p| !p.is_empty()),
+                "systemPrompt": system_prompt.filter(|p| !p.trim().is_empty()),
+                "settings": settings,
+            }),
+        )
     }
 
     pub fn rename_chat(&self, id: &str, title: &str) -> ApiResult<Chat> {
         self.patch(&format!("/chats/{id}"), &json!({ "title": title }))
+    }
+
+    /// Changes a chat: `title`, `pinned`, `modelId`, `systemPrompt`, `settings` (merged),
+    /// `leafId` (the branch shown), `projectId`.
+    pub fn update_chat(&self, id: &str, patch: &Value) -> ApiResult<Chat> {
+        self.patch(&format!("/chats/{id}"), patch)
+    }
+
+    /// The person has seen the chat's answers.
+    pub fn mark_read(&self, id: &str) -> ApiResult<()> {
+        self.request(&self.agent, "POST", &format!("/chats/{id}/read"), None).map(|_| ())
+    }
+
+    /// The chats with a tool call waiting for the person.
+    pub fn waiting(&self) -> ApiResult<Vec<String>> {
+        let v: Value = self.get("/chats/waiting")?;
+        Ok(v["chats"].as_array().into_iter().flatten().filter_map(|c| c.as_str().map(String::from)).collect())
+    }
+
+    /// Allows or declines a call of a server-side tool that waits for the person.
+    pub fn decide(&self, call_id: &str, allow: bool) -> ApiResult<()> {
+        self.request(&self.agent, "POST", &format!("/tool-calls/{call_id}/decision"), Some(&json!({ "allow": allow }))).map(|_| ())
+    }
+
+    /// `/schedule …`: the server sends a prompt in the chat on a schedule (`text` like
+    /// `daily 08:00 Summarize the news`). Answers with `label`, `next`, `prompt`.
+    pub fn set_schedule(&self, chat: &str, text: &str, tz: &str) -> ApiResult<Value> {
+        self.put(&format!("/chats/{chat}/schedule"), &json!({ "text": text, "tz": tz }))
+    }
+
+    pub fn delete_schedule(&self, chat: &str) -> ApiResult<()> {
+        self.delete(&format!("/chats/{chat}/schedule"))
     }
 
     pub fn delete_chat(&self, id: &str) -> ApiResult<()> {
@@ -426,6 +503,18 @@ impl Client {
     pub fn send(&self, chat_id: &str, msg: &SendMessage, on_event: impl FnMut(&Value) -> bool) -> ApiResult<()> {
         let body = serde_json::to_value(msg).unwrap_or_default();
         self.events("POST", &format!("/chats/{chat_id}/messages"), Some(&body), on_event)
+    }
+
+    /// Writes the answer to the user message `message` again (a new branch beside the old one).
+    pub fn regenerate(&self, chat_id: &str, message: &str, options: &SendMessage, on_event: impl FnMut(&Value) -> bool) -> ApiResult<()> {
+        let mut body = serde_json::to_value(options).unwrap_or_default();
+        if let Some(o) = body.as_object_mut() {
+            for key in ["content", "parentId", "attachments", "command"] {
+                o.remove(key);
+            }
+            o.insert("messageId".into(), Value::String(message.to_string()));
+        }
+        self.events("POST", &format!("/chats/{chat_id}/regenerate"), Some(&body), on_event)
     }
 
     /// Follows an answer that is being written (after a restart of the app).

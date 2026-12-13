@@ -78,6 +78,8 @@ fn signed_in() -> State {
             tools: true,
             web_search: true,
             vision: true,
+            reasoning: true,
+            ..Default::default()
         }],
         model: "m1".into(),
         chats: ["Fix the flaky login test", "Release notes for 2.4", "Compare the two vendor offers", "Why is the build slow?"]
@@ -308,6 +310,69 @@ fn approvals() {
         let mut h = harness(s, true);
         save(&mut h, name);
     }
+}
+
+/// Two versions of an answer, a server tool waiting for the person, a queued message, the
+/// chat list's markers and the composer's switches.
+#[test]
+fn branches_server_approval_and_queue() {
+    let _lock = render_lock();
+    let mut s = signed_in();
+    let mut chat = conversation();
+    let mut again = chat.messages[1].clone();
+    again.id = "a1b".into();
+    again.created_at = "2026-12-13T10:00:00Z".into();
+    again.status = "streaming".into();
+    again.content = "Looking at the Jira ticket first.".into();
+    again.parts = vec![
+        json!({ "type": "tool", "id": "s1", "connector": "Jira", "tool": "create_issue", "input": { "project": "SHOP", "title": "Flaky login test" }, "status": "asking" }),
+    ];
+    chat.messages[1].created_at = "2026-12-13T09:00:00Z".into();
+    chat.messages[0].parent_id = None;
+    chat.messages[1].parent_id = Some("u1".into());
+    again.parent_id = Some("u1".into());
+    chat.tree = vec![chat.messages[0].clone(), chat.messages[1].clone(), again.clone()];
+    chat.messages[1] = again;
+    chat.streaming = Some("a1b".into());
+    chat.pinned = true;
+    chat.schedule = Some(json!({ "label": "daily 08:00", "next": "2026-12-14T08:00:00+01:00", "prompt": "Check CI" }));
+    s.chat = chat;
+    s.queued = vec!["Also look at the logout test.".into()];
+    s.chats[0].answering = true;
+    s.chats[2].unread = true;
+    s.chats[3].schedule = Some(json!({ "label": "weekly" }));
+    s.waiting.insert("c1".into());
+    s.sources = vec!["Confluence".into()];
+    s.mcp_servers = vec!["Jira".into()];
+    s.use_mcp = true;
+    s.effort = Some("high".into());
+    let mut h = harness(s, true);
+    save(&mut h, "branches-and-server-approval");
+}
+
+#[test]
+fn account() {
+    let _lock = render_lock();
+    let mut s = signed_in();
+    let mut a = crate::account::Account { page: Some(crate::account::Page::Usage), ..Default::default() };
+    a.data.insert(
+        crate::account::Page::Usage,
+        json!({
+            "budget": { "limit": 50.0, "source": "your group", "spent": 18.4 },
+            "models": [
+                { "model": "Claude Opus 5.5", "requests": 412, "inputTokens": 3_200_000, "outputTokens": 210_000, "costUsd": 15.2 },
+                { "model": "Claude Haiku 5.5", "requests": 980, "inputTokens": 1_100_000, "outputTokens": 90_000, "costUsd": 3.2 }
+            ],
+            "days": [
+                { "day": "2026-12-11", "costUsd": 6.1, "requests": 300 },
+                { "day": "2026-12-12", "costUsd": 9.8, "requests": 610 },
+                { "day": "2026-12-13", "costUsd": 2.5, "requests": 120 }
+            ]
+        }),
+    );
+    s.account = Some(a);
+    let mut h = harness(s, false);
+    save(&mut h, "account-usage");
 }
 
 fn wait_until(h: &mut Harness<'_, App>, what: &str, done: impl Fn(&App) -> bool) {

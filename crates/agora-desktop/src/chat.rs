@@ -5,12 +5,35 @@ use agora_core::api::Message;
 use egui::{Align, Key, Layout, Modifiers, RichText, Ui};
 use serde_json::Value;
 
-use crate::app::{App, Connection, tool_summary};
+use std::collections::HashMap;
+
+use crate::app::{App, Connection, EFFORTS, Picture, clock, tool_summary};
 use crate::icons::{Icon, icon_button};
 use crate::{markdown, theme};
 
 /// The widest the conversation is drawn.
 const COLUMN: f32 = 820.0;
+
+/// What the person did to a message.
+enum Act {
+    Undo(String),
+    /// edit a sent message: its id and text
+    Edit(String, String),
+    SendEdit,
+    CancelEdit,
+    /// show the branch of this message
+    Branch(String),
+    Regenerate(String),
+    /// a server-side tool call: allow or decline
+    Decide(String, bool),
+    Picture(String),
+}
+
+/// What drawing a message needs besides the message.
+struct Show<'a> {
+    pictures: &'a HashMap<String, Picture>,
+    acts: Vec<Act>,
+}
 
 impl App {
     pub fn chat_ui(&mut self, ui: &mut Ui) {
@@ -25,9 +48,30 @@ impl App {
 
     fn head_ui(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            let title = if self.s.chat.title.is_empty() || self.s.chat.id.is_none() { "New chat" } else { &self.s.chat.title };
-            ui.label(RichText::new(title).strong().size(15.0));
+            let title = if self.s.chat.title.is_empty() || self.s.chat.id.is_none() { "New chat".to_string() } else { self.s.chat.title.clone() };
+            let title = if self.s.chat.pinned { format!("★ {title}") } else { title };
+            let head = ui.add(egui::Label::new(RichText::new(title).strong().size(15.0)).truncate().sense(egui::Sense::click()));
+            if head.double_clicked()
+                && let Some(id) = self.s.chat.id.clone()
+            {
+                self.s.rename = Some((id, self.s.chat.title.clone()));
+            }
+            if let Some(p) = self.s.chat.project_id.as_ref().and_then(|p| self.s.projects.iter().find(|x| &x.id == p)) {
+                ui.label(RichText::new(&p.name).small().weak()).on_hover_text("The chat's project");
+            }
+            if let Some(s) = &self.s.chat.schedule {
+                ui.label(RichText::new(format!("⏰ {}", s["label"].as_str().unwrap_or_default())).small().weak()).on_hover_text(format!(
+                    "Next {}: “{}”  (/schedule off ends it)",
+                    clock(s["next"].as_str().unwrap_or_default()),
+                    s["prompt"].as_str().unwrap_or_default()
+                ));
+            }
+            if let Some(t) = self.s.chat.continue_until.clone().filter(|t| t.as_str() > chrono::Utc::now().to_rfc3339().as_str()) {
+                ui.label(RichText::new(format!("↻ until {}", clock(&t))).small().weak())
+                    .on_hover_text("/continue: “continue” is sent whenever the answer stops (/continue off ends it)");
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                self.chat_menu(ui);
                 let side =
                     icon_button(ui, Icon::Laptop, if self.s.side_open { "Hide this computer's panel" } else { "Show what this computer can do for the model" });
                 if side.clicked() {
@@ -45,9 +89,75 @@ impl App {
                 });
                 if before != self.s.model {
                     self.apply_settings();
+                    if let Some(id) = self.s.chat.id.clone() {
+                        self.update_chat(&id, serde_json::json!({ "modelId": self.s.model }));
+                    }
                 }
             });
         });
+    }
+
+    /// The chat's menu: rename, pin, instructions, project, export, delete.
+    fn chat_menu(&mut self, ui: &mut Ui) {
+        let id = self.s.chat.id.clone();
+        ui.menu_button("⋯", |ui| {
+            if ui.add_enabled(id.is_some(), egui::Button::new("Rename…")).clicked() {
+                self.s.rename = id.clone().map(|i| (i, self.s.chat.title.clone()));
+                ui.close();
+            }
+            if ui.add_enabled(id.is_some(), egui::Button::new(if self.s.chat.pinned { "Unpin" } else { "Pin" })).clicked() {
+                self.s.chat.pinned = !self.s.chat.pinned;
+                if let Some(id) = &id {
+                    self.toggle_pin(id);
+                }
+                ui.close();
+            }
+            let allowed = self.s.me.as_ref().is_none_or(|m| m.allow_user_system_prompt);
+            let label = if self.s.chat.system_prompt.trim().is_empty() { "Instructions…" } else { "Instructions… (set)" };
+            if ui.add_enabled(allowed, egui::Button::new(label)).on_hover_text("What the model should know and do in this chat").clicked() {
+                self.s.instructions = Some(self.s.chat.system_prompt.clone());
+                ui.close();
+            }
+            if self.s.projects_known {
+                ui.menu_button("Project", |ui| {
+                    let mut chosen = None;
+                    if ui.selectable_label(self.s.chat.project_id.is_none(), "None").clicked() {
+                        chosen = Some(None);
+                    }
+                    for p in &self.s.projects {
+                        if ui.selectable_label(self.s.chat.project_id.as_deref() == Some(p.id.as_str()), &p.name).clicked() {
+                            chosen = Some(Some(p.id.clone()));
+                        }
+                    }
+                    if let Some(p) = chosen {
+                        self.set_chat_project(p);
+                        ui.close();
+                    }
+                });
+            }
+            if ui.add_enabled(!self.s.chat.messages.is_empty(), egui::Button::new("Save as Markdown…")).clicked() {
+                self.export_chat();
+                ui.close();
+            }
+            if ui.add_enabled(!self.s.chat.messages.is_empty(), egui::Button::new("Copy as Markdown")).clicked() {
+                let md: Vec<String> = self
+                    .s
+                    .chat
+                    .messages
+                    .iter()
+                    .map(|m| format!("## {}\n\n{}", if m.role == "user" { "You" } else { m.model_name.as_deref().unwrap_or("Assistant") }, m.content))
+                    .collect();
+                ui.ctx().copy_text(format!("# {}\n\n{}\n", self.s.chat.title, md.join("\n\n")));
+                ui.close();
+            }
+            ui.separator();
+            if ui.add_enabled(id.is_some(), egui::Button::new("Delete…")).clicked() {
+                self.s.confirm_delete = id.clone().map(|i| (i, self.s.chat.title.clone()));
+                ui.close();
+            }
+        })
+        .response
+        .on_hover_text("This chat");
     }
 
     fn messages_ui(&mut self, ui: &mut Ui) {
@@ -64,22 +174,42 @@ impl App {
         }
         let streaming = self.s.chat.streaming.clone();
         let messages = std::mem::take(&mut self.s.chat.messages);
-        let mut undo = None;
+        let pictures = std::mem::take(&mut self.s.pictures);
+        let mut show = Show { pictures: &pictures, acts: Vec::new() };
+        let last = messages.last().map(|m| m.id.clone());
         for m in &messages {
+            let siblings = self.siblings(m);
+            let at = siblings.iter().position(|s| s == &m.id).unwrap_or(0);
+            let nav = (siblings.len() > 1 && streaming.is_none()).then(|| (at, siblings.clone()));
             if m.role == "user" {
-                user_message(ui, m);
+                let editing = self.s.editing.as_mut().filter(|(id, _)| id == &m.id).map(|(_, t)| t);
+                user_message(ui, m, editing, nav, streaming.is_none(), &mut show);
             } else {
                 let live = streaming.as_deref() == Some(m.id.as_str());
                 let files = self.s.changed.iter().find(|c| c.message == m.id).map_or(0, |c| c.paths.len());
-                if assistant_message(ui, &mut self.s.md, m, live, files, streaming.is_none() && !self.s.undoing) {
-                    undo = Some(m.id.clone());
-                }
+                let may = streaming.is_none() && !self.s.undoing;
+                assistant_message(ui, &mut self.s.md, m, live, files, may, nav, last.as_deref() == Some(m.id.as_str()), &mut show);
             }
             ui.add_space(14.0);
         }
+        let acts = std::mem::take(&mut show.acts);
+        self.s.pictures = pictures;
         self.s.chat.messages = messages;
-        if let Some(id) = undo {
-            self.ask_undo(&id);
+        let mut send_edit = false;
+        for act in acts {
+            match act {
+                Act::Undo(id) => self.ask_undo(&id),
+                Act::CancelEdit => self.s.editing = None,
+                Act::SendEdit => send_edit = true,
+                Act::Edit(id, text) => self.s.editing = Some((id, text)),
+                Act::Branch(id) => self.show_branch(&id),
+                Act::Regenerate(id) => self.regenerate(&id),
+                Act::Decide(call, allow) => self.decide_server(&call, allow),
+                Act::Picture(id) => self.want_picture(&id),
+            }
+        }
+        if send_edit {
+            self.send_edit();
         }
         if streaming.as_deref() == Some("") {
             ui.horizontal(|ui| {
@@ -134,6 +264,37 @@ impl App {
             }
             let busy = self.s.chat.streaming.is_some();
             let id = ui.make_persistent_id("message");
+            // what is sent when the answer ends
+            if !self.s.queued.is_empty() {
+                let mut remove = None;
+                let mut now = false;
+                theme::card(ui.visuals()).inner_margin(egui::Margin::symmetric(8, 5)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new(if self.s.held { "Waiting to be sent (the answer was stopped):" } else { "Sent when the answer ends:" }).small().weak(),
+                    );
+                    for (n, q) in self.s.queued.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            if ui.small_button("×").on_hover_text("Don't send this").clicked() {
+                                remove = Some(n);
+                            }
+                            ui.add(egui::Label::new(RichText::new(q).small()).truncate());
+                        });
+                    }
+                    if !busy && ui.small_button("Send now").clicked() {
+                        now = true;
+                    }
+                });
+                if let Some(n) = remove {
+                    self.s.queued.remove(n);
+                    if self.s.queued.is_empty() {
+                        self.s.held = false;
+                    }
+                }
+                if now {
+                    self.send_queued(None);
+                }
+            }
             // the files that go with the message
             if !self.s.attachments.is_empty() {
                 let mut remove = None;
@@ -208,11 +369,18 @@ impl App {
             }
             ui.add_space(2.0);
             ui.horizontal(|ui| {
-                self.toggles_ui(ui);
+                // the switches wrap; the buttons keep their place on the right
+                let room = (ui.available_width() - if busy { 170.0 } else { 90.0 }).max(120.0);
+                ui.allocate_ui_with_layout(egui::vec2(room, 0.0), Layout::left_to_right(Align::Center).with_main_wrap(true), |ui| self.toggles_ui(ui));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if busy {
                         if ui.add(egui::Button::image_and_text(Icon::Stop.image(ui), "Stop")).clicked() {
                             self.stop();
+                        }
+                        let ready = !self.s.input.trim().is_empty();
+                        let queue = ui.add_enabled(ready, egui::Button::new("Queue")).on_hover_text("Sent when the answer ends (Enter does the same)");
+                        if (queue.clicked() || enter) && ready {
+                            self.send();
                         }
                     } else {
                         let ready = (!self.s.input.trim().is_empty() || !self.s.attachments.is_empty()) && !self.s.chat.loading;
@@ -240,11 +408,56 @@ impl App {
             self.pick_files();
         }
         let model_tools = self.current_model().is_none_or(|m| m.tools);
-        if let Some(m) = self.current_model().filter(|m| m.web_search) {
-            let _ = m;
-            chip(ui, &mut self.s.web, Icon::Search, "Web", "Let the model search the web", true);
+        let web_changed =
+            self.current_model().is_some_and(|m| m.web_search) && chip(ui, &mut self.s.web, Icon::Globe, "Web", "Let the model search the web", true);
+        let mut changed = false;
+        if !self.s.sources.is_empty() {
+            let hint = format!("Let the model search your connected sources: {}", self.s.sources.join(", "));
+            changed |= chip(ui, &mut self.s.knowledge, Icon::Search, "Knowledge", &hint, true);
+        }
+        if !self.s.mcp_servers.is_empty() {
+            let hint = if model_tools {
+                format!("Let the model use the tools of your services: {}", self.s.mcp_servers.join(", "))
+            } else {
+                "This model can't use tools".into()
+            };
+            let mut on = self.s.use_mcp && model_tools;
+            if chip(ui, &mut on, Icon::Plug, "Tools", &hint, model_tools) {
+                self.s.use_mcp = on;
+                changed = true;
+            }
+        }
+        if self.current_model().is_some_and(|m| m.reasoning) {
+            let shown = self.s.effort.clone().unwrap_or_else(|| "Effort".into());
+            egui::ComboBox::from_id_salt("effort")
+                .selected_text(shown)
+                .width(80.0)
+                .show_ui(ui, |ui| {
+                    changed |= ui.selectable_value(&mut self.s.effort, None, "default").changed();
+                    for e in EFFORTS {
+                        changed |= ui.selectable_value(&mut self.s.effort, Some(e.to_string()), e).changed();
+                    }
+                })
+                .response
+                .on_hover_text("How hard the model thinks before it answers");
         }
         let cloud = self.s.policy.cloud && self.s.use_cloud;
+        if cloud && self.s.cloud_envs.len() > 1 {
+            let name = |id: &str| self.s.cloud_envs.iter().find(|(i, _)| i == id).map(|(_, n)| n.clone());
+            let shown = name(&self.s.cloud_env).or_else(|| name(&self.s.default_env).map(|n| format!("{n} (default)"))).unwrap_or_else(|| "Environment".into());
+            let envs = self.s.cloud_envs.clone();
+            egui::ComboBox::from_id_salt("cloud-env")
+                .selected_text(shown)
+                .width(110.0)
+                .show_ui(ui, |ui| {
+                    changed |= ui.selectable_value(&mut self.s.cloud_env, String::new(), "The default").changed();
+                    for (id, n) in &envs {
+                        changed |= ui.selectable_value(&mut self.s.cloud_env, id.clone(), n).changed();
+                    }
+                })
+                .response
+                .on_hover_text("The cloud environment this chat works in");
+        }
         if self.s.policy.code.is_some() {
             let ready = self.s.workspace.is_some() && !offline && model_tools && !cloud;
             let why = if cloud {
@@ -275,6 +488,7 @@ impl App {
             let mut on = self.s.use_cloud && ready;
             if chip(ui, &mut on, Icon::Container, "Server", why, ready) {
                 self.s.use_cloud = on;
+                changed = true;
             }
         }
         if self.s.policy.browser.is_some() {
@@ -312,6 +526,9 @@ impl App {
             })
             .response
             .on_hover_text("Local connectors the model may use in the next answer");
+        }
+        if changed || web_changed {
+            self.switches_changed();
         }
     }
 }
@@ -351,31 +568,113 @@ fn column(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     });
 }
 
-fn user_message(ui: &mut Ui, m: &Message) {
+/// ‹ 2 / 3 ›: the branches beside a message.
+fn branches(ui: &mut Ui, nav: Option<(usize, Vec<String>)>, show: &mut Show) {
+    let Some((at, ids)) = nav else { return };
+    if ui.add_enabled(at > 0, egui::Button::new("‹").small()).on_hover_text("The version before").clicked() {
+        show.acts.push(Act::Branch(ids[at - 1].clone()));
+    }
+    ui.label(RichText::new(format!("{} / {}", at + 1, ids.len())).small().weak());
+    if ui.add_enabled(at + 1 < ids.len(), egui::Button::new("›").small()).on_hover_text("The version after").clicked() {
+        show.acts.push(Act::Branch(ids[at + 1].clone()));
+    }
+}
+
+/// An image of a message (an attachment, a made picture), or its name.
+fn picture(ui: &mut Ui, f: &Value, show: &mut Show) {
+    let (id, name) = (f["id"].as_str().unwrap_or_default(), f["name"].as_str().unwrap_or("file"));
+    let media = f["mediaType"].as_str().unwrap_or_default();
+    if id.is_empty() || !media.starts_with("image/") {
+        let n = f["size"].as_u64().unwrap_or(0) as usize;
+        ui.label(RichText::new(if n > 0 { format!("📎 {name} · {}", size(n)) } else { format!("📎 {name}") }).small().weak());
+        return;
+    }
+    match show.pictures.get(id) {
+        Some(Picture::Ready(uri)) => {
+            let r = ui
+                .add(egui::Image::new(uri.clone()).max_width(ui.available_width().min(420.0)).max_height(360.0).corner_radius(6.0).sense(egui::Sense::click()));
+            r.on_hover_text(name);
+        }
+        Some(Picture::Failed(e)) => {
+            ui.label(RichText::new(format!("📎 {name} ({e})")).small().weak());
+        }
+        Some(Picture::Loading) => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new(name).small().weak());
+            });
+        }
+        None => {
+            show.acts.push(Act::Picture(id.to_string()));
+            ui.label(RichText::new(name).small().weak());
+        }
+    }
+}
+
+fn user_message(ui: &mut Ui, m: &Message, editing: Option<&mut String>, nav: Option<(usize, Vec<String>)>, idle: bool, show: &mut Show) {
     let width = ui.available_width();
+    if let Some(text) = editing {
+        theme::card(ui.visuals()).show(ui, |ui| {
+            ui.set_width(width);
+            ui.add(egui::TextEdit::multiline(text).desired_width(f32::INFINITY).desired_rows(3));
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(idle && !text.trim().is_empty(), egui::Button::new("Send"))
+                    .on_hover_text("Sends the edited message: a new version beside the old one")
+                    .clicked()
+                {
+                    show.acts.push(Act::SendEdit);
+                }
+                if ui.button("Cancel").clicked() {
+                    show.acts.push(Act::CancelEdit);
+                }
+            });
+        });
+        return;
+    }
     ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
         theme::card(ui.visuals()).show(ui, |ui| {
             ui.set_max_width(width * 0.8);
             ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
                 for p in m.parts.iter().filter(|p| p["type"] == "attachment") {
-                    let n = p["size"].as_u64().unwrap_or(0) as usize;
-                    ui.label(RichText::new(format!("📎 {} · {}", p["name"].as_str().unwrap_or("file"), size(n))).small().weak());
+                    picture(ui, p, show);
                 }
                 if !m.content.is_empty() {
-                    ui.label(&m.content);
+                    ui.add(egui::Label::new(&m.content).selectable(true));
                 }
             });
+        });
+    });
+    ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
+        if idle && ui.small_button("Edit").on_hover_text("Change the message and send it again (a new version)").clicked() {
+            show.acts.push(Act::Edit(m.id.clone(), m.content.clone()));
+        }
+        if !m.content.is_empty() && ui.small_button("Copy").clicked() {
+            ui.ctx().copy_text(m.content.clone());
+        }
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| branches(ui, nav, show));
         });
     });
 }
 
 /// An answer. `files`: how many files it changed that can be put back; returns whether the
 /// person asked for that.
-fn assistant_message(ui: &mut Ui, md: &mut markdown::Cache, m: &Message, live: bool, files: usize, may_undo: bool) -> bool {
-    let mut undo = false;
+#[allow(clippy::too_many_arguments)]
+fn assistant_message(
+    ui: &mut Ui,
+    md: &mut markdown::Cache,
+    m: &Message,
+    live: bool,
+    files: usize,
+    may_undo: bool,
+    nav: Option<(usize, Vec<String>)>,
+    last: bool,
+    show: &mut Show,
+) {
     let id = egui::Id::new(("msg", &m.id));
     for (n, part) in m.parts.iter().enumerate() {
-        part_ui(ui, id.with(n), part, live);
+        part_ui(ui, id.with(n), part, live, show);
     }
     if !m.content.is_empty() {
         let blocks = md.get(&m.id, &m.content);
@@ -390,7 +689,7 @@ fn assistant_message(ui: &mut Ui, md: &mut markdown::Cache, m: &Message, live: b
         } else {
             ui.spinner();
         }
-        return false;
+        return;
     }
     if let Some(e) = &m.error {
         ui.colored_label(ui.visuals().error_fg_color, e);
@@ -412,19 +711,23 @@ fn assistant_message(ui: &mut Ui, md: &mut markdown::Cache, m: &Message, live: b
         if let Some(ms) = m.duration_ms {
             about.push(format!("{:.1} s", ms as f64 / 1000.0));
         }
+        branches(ui, nav, show);
         ui.label(RichText::new(about.join(" · ")).small().weak());
         if !m.content.is_empty() && ui.small_button("Copy").on_hover_text("Copy the answer").clicked() {
             ui.ctx().copy_text(m.content.clone());
+        }
+        if may_undo && ui.small_button(if last { "Retry" } else { "Write again" }).on_hover_text("Writes this answer again: a new version beside it").clicked()
+        {
+            show.acts.push(Act::Regenerate(m.id.clone()));
         }
         if files > 0 {
             let label = if files == 1 { "Undo the file change".to_string() } else { format!("Undo {files} file changes") };
             let hint = "Puts the files this answer wrote or edited back as they were before it. What commands changed isn't covered.";
             if ui.add_enabled(may_undo, egui::Button::new(label).small()).on_hover_text(hint).clicked() {
-                undo = true;
+                show.acts.push(Act::Undo(m.id.clone()));
             }
         }
     });
-    undo
 }
 
 /// A file size as people read it.
@@ -432,7 +735,7 @@ fn size(bytes: usize) -> String {
     if bytes >= 1_000_000 { format!("{:.1} MB", bytes as f64 / 1e6) } else { format!("{} kB", bytes.div_ceil(1000)) }
 }
 
-fn thousands(n: i64) -> String {
+pub fn thousands(n: i64) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
@@ -445,7 +748,7 @@ fn thousands(n: i64) -> String {
 }
 
 /// Something the model did besides writing: thinking, a search, a tool call.
-fn part_ui(ui: &mut Ui, id: egui::Id, part: &Value, live: bool) {
+fn part_ui(ui: &mut Ui, id: egui::Id, part: &Value, live: bool, show: &mut Show) {
     let text = |key: &str| part[key].as_str().unwrap_or_default();
     match text("type") {
         "reasoning" => {
@@ -485,10 +788,10 @@ fn part_ui(ui: &mut Ui, id: egui::Id, part: &Value, live: bool) {
             // a sub-agent's call: set in under it
             ui.horizontal(|ui| {
                 ui.add_space(18.0);
-                ui.vertical(|ui| tool_part(ui, id, part, live));
+                ui.vertical(|ui| tool_part(ui, id, part, live, show));
             });
         }
-        "tool" => tool_part(ui, id, part, live),
+        "tool" => tool_part(ui, id, part, live, show),
         "agent" => {
             let status = text("status");
             let steps = part["steps"].as_u64().unwrap_or(0);
@@ -535,7 +838,7 @@ fn web_link(ui: &mut Ui, label: &str, url: &str) {
 }
 
 /// A tool call on this computer: what it was, how it went, and its output on demand.
-fn tool_part(ui: &mut Ui, id: egui::Id, part: &Value, live: bool) {
+fn tool_part(ui: &mut Ui, id: egui::Id, part: &Value, live: bool, show: &mut Show) {
     let text = |key: &str| part[key].as_str().unwrap_or_default();
     let (tool, status) = (text("tool"), text("status"));
     let icon = match text("feature") {
@@ -563,6 +866,9 @@ fn tool_part(ui: &mut Ui, id: egui::Id, part: &Value, live: bool) {
                     }
                     "running" => {
                         ui.label(RichText::new("interrupted").small().weak());
+                    }
+                    "asking" => {
+                        ui.label(RichText::new("waits for you").small().color(theme::WARN));
                     }
                     "done" => {
                         ui.add(Icon::Success.image(ui));
@@ -593,7 +899,26 @@ fn tool_part(ui: &mut Ui, id: egui::Id, part: &Value, live: bool) {
         let output = text("output");
         let error = text("error");
         for f in part["media"].as_array().into_iter().flatten() {
-            ui.label(RichText::new(format!("Shown to the model: {}", f["name"].as_str().unwrap_or("file"))).small().weak());
+            if f["id"].is_string() {
+                picture(ui, f, show);
+            } else {
+                ui.label(RichText::new(format!("Shown to the model: {}", f["name"].as_str().unwrap_or("file"))).small().weak());
+            }
+        }
+        // a call of a server-side tool that the person allows or declines
+        let asking = status == "asking";
+        if asking {
+            if !open && part["input"].as_object().is_some_and(|o| !o.is_empty()) {
+                markdown::code_block(ui, id.with("ask"), "input", &serde_json::to_string_pretty(&part["input"]).unwrap_or_default());
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Allow").clicked() {
+                    show.acts.push(Act::Decide(text("id").to_string(), true));
+                }
+                if ui.button("Decline").clicked() {
+                    show.acts.push(Act::Decide(text("id").to_string(), false));
+                }
+            });
         }
         if open {
             match tool {

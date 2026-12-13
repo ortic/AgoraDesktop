@@ -51,6 +51,17 @@ pub fn builtins() -> Vec<Command> {
         act("compact", "Summarize the conversation so far to free the model's context"),
         act("undo", "Put back the files the last answer wrote or edited"),
         act("model", "Switch the model: /model <name>"),
+        act("rename", "Give the chat a title: /rename <title>"),
+        act("retry", "Write the last answer again"),
+        act("stop", "Stop the answer being written"),
+        act("web", "Web search on or off: /web, /web off"),
+        act("effort", "How hard a thinking model thinks: /effort low|medium|high|xhigh|max, /effort off"),
+        act("project", "Move the chat into a project: /project <name>, /project none"),
+        act("continue", "Send \"continue\" whenever the answer stops, for a while: /continue 5h, /continue off"),
+        act("schedule", "Have the server send a prompt on a schedule: /schedule daily 08:00 <prompt>, /schedule off, /schedule run"),
+        act("instructions", "The chat's own instructions for the model"),
+        act("export", "Save the chat as a Markdown file"),
+        act("pin", "Pin or unpin the chat"),
         Command {
             name: "init".into(),
             description: "Have the model write AGENTS.md for this project".into(),
@@ -197,7 +208,7 @@ mod tests {
         assert_eq!(parse("not a command"), None);
         assert_eq!(expand("Do it.", "now"), "Do it.\n\nnow");
         let all = builtins();
-        assert_eq!(matching(&all, "/co").iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["compact"]);
+        assert_eq!(matching(&all, "/co").iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["compact", "continue"]);
         assert!(matching(&all, "/compact now").is_empty());
     }
 }

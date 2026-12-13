@@ -116,8 +116,31 @@ impl App {
             }
             ui.add_space(4.0);
         }
-        let search = ui.add(egui::TextEdit::singleline(&mut self.s.search).hint_text("Search chats").desired_width(f32::INFINITY));
-        if search.changed() {
+        let mut search_changed = false;
+        ui.horizontal(|ui| {
+            let filters = [
+                ("", "All"),
+                ("unread", "Unread"),
+                ("pinned", "Pinned"),
+                ("scheduled", "Scheduled"),
+                ("waiting", "Waiting for you"),
+                ("answering", "Being written"),
+            ];
+            let shown = filters.iter().find(|(k, _)| *k == self.s.chat_filter).map(|(_, l)| *l).unwrap_or("All");
+            let search = ui.add(egui::TextEdit::singleline(&mut self.s.search).hint_text("Search chats").desired_width(ui.available_width() - 34.0));
+            search_changed = search.changed();
+            ui.menu_button(if self.s.chat_filter.is_empty() { "≡" } else { "≡•" }, |ui| {
+                for (k, l) in filters {
+                    if ui.selectable_label(self.s.chat_filter == k, l).clicked() {
+                        self.s.chat_filter = k.to_string();
+                        ui.close();
+                    }
+                }
+            })
+            .response
+            .on_hover_text(format!("Show: {shown}"));
+        });
+        if search_changed {
             self.load_chats();
         }
         ui.add_space(6.0);
@@ -135,12 +158,53 @@ impl App {
                 }
                 let mut open = None;
                 let mut delete = None;
+                let mut pin = None;
+                let mut rename = None;
                 let current = self.s.chat.id.clone();
                 let all = self.s.project.is_empty();
-                for c in &self.s.chats {
+                let filter = self.s.chat_filter.clone();
+                let mut chats: Vec<&agora_core::api::ChatSummary> = self
+                    .s
+                    .chats
+                    .iter()
+                    .filter(|c| match filter.as_str() {
+                        "unread" => c.unread || c.answering || self.s.waiting.contains(&c.id),
+                        "pinned" => c.pinned,
+                        "scheduled" => c.schedule.as_ref().is_some_and(|s| s.is_object()),
+                        "waiting" => self.s.waiting.contains(&c.id),
+                        "answering" => c.answering,
+                        _ => true,
+                    })
+                    .collect();
+                // pinned ones first, as in the web app
+                chats.sort_by_key(|c| !c.pinned);
+                if chats.is_empty() && !self.s.chats.is_empty() {
+                    ui.weak("No chats match the filter.");
+                }
+                for c in chats {
                     let selected = current.as_deref() == Some(c.id.as_str());
                     let title = if c.pinned { format!("★ {}", c.title) } else { c.title.clone() };
-                    let row = ui.add_sized([ui.available_width(), 26.0], egui::Button::selectable(selected, RichText::new(title)).truncate().right_text(""));
+                    let waits = self.s.waiting.contains(&c.id);
+                    let mark = if waits {
+                        RichText::new("●").color(theme::WARN)
+                    } else if c.answering {
+                        RichText::new("…").color(theme::SUCCESS)
+                    } else if c.unread && !selected {
+                        RichText::new("●").color(ui.visuals().hyperlink_color)
+                    } else if c.schedule.as_ref().is_some_and(|s| s.is_object()) {
+                        RichText::new("⏰").weak()
+                    } else {
+                        RichText::new("")
+                    };
+                    let text = if c.unread && !selected { RichText::new(title).strong() } else { RichText::new(title) };
+                    let row = ui.add_sized([ui.available_width(), 26.0], egui::Button::selectable(selected, text).truncate().right_text(mark));
+                    let row = if waits {
+                        row.on_hover_text("Waits for you to allow a tool call")
+                    } else if c.answering {
+                        row.on_hover_text("An answer is being written")
+                    } else {
+                        row
+                    };
                     // among all chats, which project one belongs to
                     let row = match c.project.as_deref().filter(|_| all) {
                         Some(p) => row.on_hover_text(format!("In the project {p}")),
@@ -150,6 +214,14 @@ impl App {
                         open = Some(c.id.clone());
                     }
                     row.context_menu(|ui| {
+                        if ui.button("Rename…").clicked() {
+                            rename = Some((c.id.clone(), c.title.clone()));
+                            ui.close();
+                        }
+                        if ui.button(if c.pinned { "Unpin" } else { "Pin" }).clicked() {
+                            pin = Some(c.id.clone());
+                            ui.close();
+                        }
                         if ui.button("Delete").clicked() {
                             delete = Some((c.id.clone(), c.title.clone()));
                             ui.close();
@@ -162,6 +234,15 @@ impl App {
                 if delete.is_some() {
                     self.s.confirm_delete = delete;
                 }
+                if let Some(id) = pin {
+                    if self.s.chat.id.as_deref() == Some(id.as_str()) {
+                        self.s.chat.pinned = !self.s.chat.pinned;
+                    }
+                    self.toggle_pin(&id);
+                }
+                if rename.is_some() {
+                    self.s.rename = rename;
+                }
             });
         });
     }
@@ -172,7 +253,7 @@ impl App {
             let name = self.s.me.as_ref().and_then(|m| m.user.as_ref()).map(|u| u.name.clone()).unwrap_or_default();
             ui.add(egui::Label::new(name).truncate());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if icon_button(ui, Icon::Settings, "Settings").clicked() {
+                if icon_button(ui, Icon::Settings, "Settings of this app").clicked() {
                     self.s.settings_open = true;
                     if self.s.policy.share_models {
                         self.load_ollama_models();
@@ -180,6 +261,9 @@ impl App {
                     if agora_core::tools::wsl::available() {
                         self.load_wsl_distros();
                     }
+                }
+                if icon_button(ui, Icon::User, "Your account: usage, projects, cloud environments, services, devices, API tokens").clicked() {
+                    self.open_account(crate::account::Page::Usage);
                 }
             });
         });
@@ -574,6 +658,65 @@ impl App {
             if close {
                 self.s.new_project = None;
             }
+        }
+        if let Some((id, mut title)) = self.s.rename.clone() {
+            let (mut close, mut save) = (false, false);
+            egui::Modal::new(egui::Id::new("rename-chat")).show(&ctx, |ui| {
+                ui.set_width(380.0);
+                ui.label(RichText::new("Rename the chat").strong());
+                let field = ui.add(egui::TextEdit::singleline(&mut title).desired_width(f32::INFINITY).char_limit(200));
+                field.request_focus();
+                if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    save = true;
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(!title.trim().is_empty(), egui::Button::new("Save")).clicked() {
+                        save = true;
+                    }
+                    if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        close = true;
+                    }
+                });
+            });
+            if save && !title.trim().is_empty() {
+                let t = title.trim().to_string();
+                if self.s.chat.id.as_deref() == Some(id.as_str()) {
+                    self.s.chat.title = t.clone();
+                }
+                if let Some(c) = self.s.chats.iter_mut().find(|c| c.id == id) {
+                    c.title = t.clone();
+                }
+                self.update_chat(&id, serde_json::json!({ "title": t }));
+                close = true;
+            }
+            self.s.rename = if close { None } else { Some((id, title)) };
+        }
+        if let Some(mut text) = self.s.instructions.clone() {
+            let (mut close, mut save) = (false, false);
+            egui::Modal::new(egui::Id::new("chat-instructions")).show(&ctx, |ui| {
+                ui.set_width(520.0);
+                ui.label(RichText::new("Instructions for this chat").strong());
+                ui.weak("What the model should know and do in this chat, besides the project's and your organization's instructions.");
+                ui.add(egui::TextEdit::multiline(&mut text).desired_width(f32::INFINITY).desired_rows(8));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Save").clicked() {
+                        save = true;
+                    }
+                    if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        close = true;
+                    }
+                });
+            });
+            if save {
+                self.s.chat.system_prompt = text.clone();
+                if let Some(id) = self.s.chat.id.clone() {
+                    self.update_chat(&id, serde_json::json!({ "systemPrompt": text }));
+                }
+                close = true;
+            }
+            self.s.instructions = if close { None } else { Some(text) };
         }
         if let Some((id, title)) = self.s.confirm_delete.clone() {
             let mut close = false;

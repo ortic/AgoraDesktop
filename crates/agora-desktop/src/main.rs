@@ -5,6 +5,7 @@
 // Release builds are GUI programs on Windows, without a console window.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod account;
 mod app;
 mod chat;
 mod icons;

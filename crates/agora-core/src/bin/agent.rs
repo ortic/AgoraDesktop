@@ -344,6 +344,8 @@ fn run(args: &[String]) -> Result<(), String> {
                 model_id: model,
                 web_search: false,
                 knowledge: false,
+                mcp: false,
+                effort: None,
                 desktop: Some(wanted),
                 attachments,
                 command: None,

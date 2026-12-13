@@ -32,6 +32,7 @@ AppUpdatesURL=https://github.com/ortic/AgoraDesktop/releases
 ; without the version, which the self-update would leave behind
 UninstallDisplayName=Agora Desktop
 UninstallDisplayIcon={app}\agora-desktop.exe
+SetupIconFile=crates\agora-desktop\assets\icon.ico
 VersionInfoVersion={#Version}
 PrivilegesRequired=lowest
 DefaultDirName={localappdata}\Programs\Agora Desktop

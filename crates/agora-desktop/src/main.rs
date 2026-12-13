@@ -56,12 +56,19 @@ fn run(renderer: eframe::Renderer, paths: Option<Paths>) -> eframe::Result {
             .with_title("Agora")
             .with_app_id("agora-desktop")
             .with_inner_size([1320.0, 860.0])
-            .with_min_inner_size([760.0, 480.0]),
+            .with_min_inner_size([760.0, 480.0])
+            .with_icon(icon()),
         persistence_path: paths.as_ref().map(|p| p.data_dir.join("window.ron")),
         event_loop_builder: x11_on_wslg(),
         ..Default::default()
     };
     eframe::run_native("agora-desktop", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, paths)))))
+}
+
+/// The window's (and taskbar's) icon: Agora's logo, as the web app's favicon. On Windows the
+/// program file carries it too (build.rs embeds assets/icon.ico).
+fn icon() -> egui::IconData {
+    eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).expect("assets/icon.png is a PNG")
 }
 
 /// Under WSLg the window opens through X11 (Xwayland). WSLg's compositor,
@@ -119,4 +126,13 @@ fn install_panic_hook(paths: Option<&Paths>) {
         }
         default_hook(panic);
     }));
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_icon_decodes() {
+        let icon = super::icon();
+        assert_eq!((icon.width, icon.height), (256, 256));
+    }
 }

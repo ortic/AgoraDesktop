@@ -29,5 +29,9 @@ tracing-subscriber.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 winit = { version = "0.30", default-features = false, features = ["x11"] }
 
+[build-dependencies]
+# the Windows program's icon (build.rs)
+winresource = { version = "0.1", default-features = false }
+
 [dev-dependencies]
 egui_kittest = { version = "0.36", features = ["eframe", "wgpu", "snapshot"] }

@@ -36,3 +36,7 @@
 - macOS CI pitfalls: Python's `http.server.HTTPServer` hangs in its bind (getfqdn) — test stand-ins use
   `socketserver.TCPServer`; ports from `bind(:0)` can repeat unless the listeners are held together. macOS jobs
   sometimes wait 15 min for a runner and get cancelled: `gh run rerun <id> --failed`.
+- Ollama auto-start (2026-12-13, commit 0b7569f): `crates/agora-core/src/ollama_server.rs` (`Supervisor` in `Host`,
+  `host.ollama()`). Config `ollama_autostart` is the newtype `config::On` (default true; derive(Default) would give false).
+  Its tests use a fake `ollama` Python script (unix only) and a lookup that sees only `ollama_path`, so a real Ollama
+  of the machine is never found. `agora-agent models` with a fake on PATH is a quick manual check.

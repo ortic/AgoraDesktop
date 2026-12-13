@@ -26,12 +26,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --title "Agora Desktop ${GITHUB_REF_NAME#v}" --notes "$(cat <<'NOTES'
-          Agora Desktop for Windows: `agora-desktop.exe` (the app) and `agora-agent.exe` (the same without a window), in one zip per processor.
+          Agora Desktop for Windows: `agora-desktop.exe` (the app) and `agora-agent.exe` (the same without a window), as an installer (`…-setup.exe`) or a zip per processor.
 
           - **x64**: Intel and AMD processors
           - **arm64**: Windows on ARM (Snapdragon and similar)
 
-          Unzip anywhere and start `agora-desktop.exe`; there is no installer. The programs aren't signed, so Windows SmartScreen asks before the first start ("More info" → "Run anyway").
+          The installer needs no administrator: it installs for you into `%LOCALAPPDATA%\Programs\Agora Desktop`, with a Start menu entry and an uninstaller. Or unzip anywhere and start `agora-desktop.exe`. Either way the app updates itself. The programs aren't signed, so Windows SmartScreen asks before the first start ("More info" → "Run anyway").
 
           Dev containers need Docker: Docker Desktop, or Docker Engine inside WSL with *Settings → Run dev containers inside WSL*.
           NOTES
@@ -45,8 +45,10 @@ jobs:
         include:
           - target: x86_64-pc-windows-msvc
             name: x64
+            arch: x64compatible
           - target: aarch64-pc-windows-msvc
             name: arm64
+            arch: arm64
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -72,3 +74,17 @@ jobs:
           Compress-Archive -Path $dir -DestinationPath "$dir.zip"
           (Get-FileHash "$dir.zip" -Algorithm SHA256).Hash.ToLower() + "  $dir.zip" | Out-File -Encoding ascii "$dir.zip.sha256"
           gh release upload $env:GITHUB_REF_NAME "$dir.zip" "$dir.zip.sha256" --clobber
+      # the installer: the same programs, installed for the person (the self-update works in its folder)
+      - name: Installer
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $find = { Get-ChildItem "${env:ProgramFiles(x86)}\Inno Setup*\ISCC.exe", "$env:ProgramFiles\Inno Setup*\ISCC.exe" -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName }
+          $iscc = & $find
+          if (-not $iscc) { choco install innosetup --no-progress -y; if ($LASTEXITCODE) { exit 1 }; $iscc = & $find }
+          $setup = "AgoraDesktop-$env:GITHUB_REF_NAME-windows-${{ matrix.name }}-setup"
+          & $iscc "/DVersion=$($env:GITHUB_REF_NAME.TrimStart('v'))" "/DArch=${{ matrix.arch }}" "/DSource=target\${{ matrix.target }}\release" "/DOutputName=$setup" installer\agora-desktop.iss
+          if ($LASTEXITCODE) { exit 1 }
+          (Get-FileHash "$setup.exe" -Algorithm SHA256).Hash.ToLower() + "  $setup.exe" | Out-File -Encoding ascii "$setup.exe.sha256"
+          gh release upload $env:GITHUB_REF_NAME "$setup.exe" "$setup.exe.sha256" --clobber

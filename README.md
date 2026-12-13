@@ -116,11 +116,16 @@ single sign-on works), and the app receives a token for this device. Devices are
 
 ## Install
 
-Windows (x64 and ARM64): a zip per [release](https://github.com/ortic/AgoraDesktop/releases); unzip
-anywhere and start `agora-desktop.exe`. The app updates itself: it looks for a new release when it
+Windows (x64 and ARM64), per [release](https://github.com/ortic/AgoraDesktop/releases): an installer
+(`…-setup.exe`, [Inno Setup](https://jrsoftware.org/isinfo.php), `installer/agora-desktop.iss`) or a
+zip; unzip anywhere and start `agora-desktop.exe`. The installer needs no administrator: it installs
+for the person into `%LOCALAPPDATA%\Programs\Agora Desktop` (a folder they can write, which the
+self-update needs), with a Start menu entry and an uninstaller; a newer setup installs over an older
+one. The app updates itself either way: it looks for a new release when it
 starts (*Settings → Look for a new version when the app starts*), and *Update to …* in the
 settings downloads the zip, checks it against its `.sha256`, puts the new programs in place of the
-running ones (the old ones are renamed to `*.old` and removed with the next start) and restarts.
+running ones (the old ones are renamed to `*.old` and removed with the next start) and restarts; in
+an installed copy it also sets the version shown in Windows' installed apps.
 `agora-agent update` does the same without a window (`--check` only tells). A release is a tag
 `v<version>` matching `version` in `Cargo.toml` (the release workflow refuses anything else).
 
@@ -247,7 +252,7 @@ whose model follows a script in the prompt; the test's comment says what it need
 
 - Plan mode and task lists, hooks, skills, notebooks
 
-- Installers and packages (cargo-packager, as DbCraft does), an app icon
+- Packages for other systems, an app icon, signed programs
 - Editing and branching of earlier messages, the knowledge toggle (use the web app)
 - Screenshots of pages for the model; the browser works on text
 - Syntax highlighting in code blocks

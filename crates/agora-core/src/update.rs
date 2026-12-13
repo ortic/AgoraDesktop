@@ -157,7 +157,73 @@ pub fn install(release: &Release, mut progress: impl FnMut(u64, u64)) -> Result<
     }
     let dir = program_dir()?;
     replace(&dir, &unpack(&data)?)?;
+    installed::set_version(&dir, &release.version);
     Ok(dir)
+}
+
+/// The installer's entry in Windows' installed apps (`installer/agora-desktop.iss`), whose
+/// version a self-update keeps up to date.
+mod installed {
+    use std::path::Path;
+
+    /// The uninstall key Inno Setup makes from the installer's AppId.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    const KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\{6F3B2A9E-4C1D-4E8B-9A27-5D0C8E1F7B34}_is1";
+
+    /// Sets the entry's version if the installer installed the programs of `dir` (not for a
+    /// copy unzipped elsewhere). Best effort: the update has worked either way.
+    #[cfg(windows)]
+    pub fn set_version(dir: &Path, version: &str) {
+        let Some(out) = reg(&["query", KEY, "/v", "InstallLocation"]) else { return };
+        let Some(location) = value(&out, "InstallLocation") else { return };
+        if !same_dir(Path::new(&location), dir) {
+            return;
+        }
+        let _ = reg(&["add", KEY, "/v", "DisplayVersion", "/t", "REG_SZ", "/d", version, "/f"]);
+    }
+
+    #[cfg(not(windows))]
+    pub fn set_version(_dir: &Path, _version: &str) {}
+
+    #[cfg(windows)]
+    fn reg(args: &[&str]) -> Option<String> {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let out = std::process::Command::new("reg").args(args).creation_flags(CREATE_NO_WINDOW).output().ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn same_dir(a: &Path, b: &Path) -> bool {
+        let norm = |p: &Path| {
+            let p = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+            p.to_string_lossy().trim_start_matches(r"\\?\").trim_end_matches(['\\', '/']).to_lowercase()
+        };
+        norm(a) == norm(b)
+    }
+
+    /// A value of `reg query`'s output (`    Name    REG_SZ    data`).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn value(output: &str, name: &str) -> Option<String> {
+        output.lines().find_map(|line| {
+            let rest = line.trim_start().strip_prefix(name)?;
+            let rest = rest.trim_start().strip_prefix("REG_SZ")?;
+            Some(rest.trim().to_string())
+        })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn reads_reg_query() {
+            let out = format!("\r\n{KEY}\r\n    InstallLocation    REG_SZ    C:\\Users\\a b\\AppData\\Local\\Programs\\Agora Desktop\\\r\n\r\n");
+            assert_eq!(value(&out, "InstallLocation").as_deref(), Some(r"C:\Users\a b\AppData\Local\Programs\Agora Desktop\"));
+            assert_eq!(value(&out, "DisplayVersion"), None);
+            assert!(same_dir(Path::new(r"C:\X\Agora Desktop\"), Path::new(r"c:\x\agora desktop")));
+        }
+    }
 }
 
 /// Compares `data` with a `sha256sum` line (`<hex>  <file>`).

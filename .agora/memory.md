@@ -21,5 +21,8 @@
   was never run on Windows itself. Version = Cargo.toml's; release.yml refuses a tag that differs.
   Releasing: bump `[workspace.package] version`, commit, `git tag -a vX.Y.Z` + push the tag; Release workflow
   takes ~5 min. v0.2.0 (first with self-update) released 2026-12-13.
+- Windows installer (2026-12-13): `installer/agora-desktop.iss` (Inno Setup, per-user, built in release.yml).
+  Its AppId is repeated in `update.rs` (`installed::KEY`): change both or neither. Compile check here: Inno Setup 6
+  (32-bit installer from jrsoftware/issrc releases) under Wine works for ISCC; running the setups under Wine didn't.
 - Another session may commit in this repo while you build: if rustc says fields you just added are missing, the
   file was briefly reverted and restored with an old mtime — `touch` the sources and build again.

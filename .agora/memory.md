@@ -6,7 +6,7 @@
   `protocol.rs` mirrors the server's `crates/server/src/desktop.rs`; a feature that needs the server is two changes.
 - Shared Ollama models (2026-12-13): app side in `crates/agora-core/src/ollama.rs` + `bridge.rs` (`models`, `llm`,
   `llmHead`/`llmChunk`/`llmEnd` messages, policy `shareModels`). Server side was written on the branch
-  `desktop-shared-models` of the Agora repo (worktree `.worktrees/desktop-models`) (committed there, not merged).
+  `desktop-shared-models` of the Agora repo (worktree `.worktrees/desktop-models`) (merged into master 2026-12-13).
 - No Ollama in this environment: tests use a stand-in TCP server (see `ollama.rs` tests).
 - Other sessions may edit this working tree at the same time: never `git add -A`; stage only your own files and
   hunks, and verify a commit in a throwaway worktree (`git worktree add /tmp/verify HEAD`, `CARGO_TARGET_DIR` of the main tree).
@@ -20,9 +20,16 @@
   (public, no token); only Windows zips exist, so elsewhere it only tells. The swap (rename running exe to `.old`)
   was never run on Windows itself. Version = Cargo.toml's; release.yml refuses a tag that differs.
   Releasing: bump `[workspace.package] version`, commit, `git tag -a vX.Y.Z` + push the tag; Release workflow
-  takes ~5 min. v0.2.0 (first with self-update) released 2026-12-13.
+  takes ~5 min. v0.2.0 (first with self-update) released 2026-12-13; v0.3.0 (web-app parity) same day; v0.4.0 (first with installers) same day.
+- The server side of shared models was merged into Agora's master (c63491e, 2026-12-13); the server has no
+  releases/tags, deploying it is separate.
 - Windows installer (2026-12-13): `installer/agora-desktop.iss` (Inno Setup, per-user, built in release.yml).
   Its AppId is repeated in `update.rs` (`installed::KEY`): change both or neither. Compile check here: Inno Setup 6
   (32-bit installer from jrsoftware/issrc releases) under Wine works for ISCC; running the setups under Wine didn't.
 - Another session may commit in this repo while you build: if rustc says fields you just added are missing, the
   file was briefly reverted and restored with an old mtime — `touch` the sources and build again.
+- Local model servers (2026-12-13, commit 6bd59ba, design "running and sharing local model servers"): app side of
+  plan steps 1–3 + a first settings section in `local_servers.rs`/`bridge.rs`. Server side on Agora's branch
+  `desktop-local-servers` (merged into master 2026-12-13, cc64593). E2E:
+  /home/agora/shared-models-test/local-servers-e2e.sh. Open: tray icon, add/edit form, "starting…" in the chat.
+  Rust's empty float `sum()` is -0.0 (shows "-0 GB"): fold from 0.0.

@@ -264,7 +264,11 @@ shared = true
 - Chat servers are announced to every server; speech, image and video ones only to a server
   whose policy names their kind in `shareKinds`.
 - *Settings → Local model servers* shows their state, GPU memory and requests of the last hour,
-  with Start, Stop, Pin and Log; the budget can be set there.
+  with Start, Stop, Pin, Log and Edit; the budget can be set there. *Add a server…* opens a form
+  for a new entry (starting from llama-server, a Python server or a copy of an existing entry, on
+  the next free port); Edit changes or removes one. Changing the port changes it in the addresses
+  and the arguments. Saved entries take effect at once (a changed one that runs is restarted),
+  no restart of the app needed; *Save and start* also loads the model to see that it works.
 
 ```bash
 agora-agent servers              # list, with state (by their health) and GPU memory

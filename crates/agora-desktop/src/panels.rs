@@ -905,9 +905,7 @@ impl App {
                             }
                         }
                     }
-                    if !self.s.local_servers.is_empty() {
-                        changed |= self.local_servers_ui(ui);
-                    }
+                    changed |= self.local_servers_ui(ui);
                 });
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
@@ -930,8 +928,10 @@ impl App {
                 self.sign_out(true, None);
             } else if close || modal.should_close() {
                 self.s.settings_open = false;
+                self.s.server_form = None;
                 self.apply_settings();
             }
+            self.server_form_ui(&ctx);
         }
     }
 }
@@ -1053,7 +1053,10 @@ impl App {
     fn local_servers_ui(&mut self, ui: &mut Ui) -> bool {
         use agora_core::local_servers::State as S;
         let mut changed = false;
-        let servers = self.host.servers();
+        // Some(None): add one; Some(Some(i)): change the i-th
+        let mut edit: Option<Option<usize>> = None;
+        let host = self.host.clone();
+        let servers = host.servers();
         let list = servers.list();
         let (used, _) = servers.budget();
         let budget = self.s.gpu_budget_gb;
@@ -1062,7 +1065,7 @@ impl App {
         ui.label(
             RichText::new(
                 "Started when someone asks for their model, stopped when idle. Shared ones are offered to everyone on your Agora server; \
-                 what people send them is processed on this computer. Add or change servers in config.toml.",
+                 what people send them is processed on this computer.",
             )
             .small()
             .weak(),
@@ -1140,6 +1143,9 @@ impl App {
                     self.s.local_servers[i].pinned = pinned;
                     changed = true;
                 }
+                if ui.small_button("Edit").on_hover_text("Change its program, port, memory and more").clicked() {
+                    edit = Some(Some(i));
+                }
             });
             if let Some(e) = &info.error {
                 ui.colored_label(ui.visuals().error_fg_color, e.lines().next().unwrap_or_default());
@@ -1152,6 +1158,12 @@ impl App {
         }
         if let Some(e) = &self.s.local_server_error {
             ui.colored_label(ui.visuals().error_fg_color, e);
+        }
+        if ui.button("Add a server…").on_hover_text("llama-server, or a Python server of a speech, image or video model").clicked() {
+            edit = Some(None);
+        }
+        if let Some(index) = edit {
+            self.open_server_form(index);
         }
         // states change on their own (starting, idle stop)
         ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));

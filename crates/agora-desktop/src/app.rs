@@ -37,6 +37,8 @@ pub enum Event {
     ProjectCreated(Result<(ProjectSummary, Vec<String>), String>),
     /// Files chosen for the project being made.
     ProjectFiles(Vec<PathBuf>),
+    /// a path chosen for the local server dialog
+    ServerFormPath(crate::server_form::PathField, Option<PathBuf>),
     Chat(String, Result<ChatDetail, String>),
     /// A new chat got its id (its first message is on the way).
     ChatCreated(String),
@@ -230,6 +232,8 @@ pub struct State {
     pub gpu_budget_gb: f64,
     /// why a server couldn't be started by hand
     pub local_server_error: Option<String>,
+    /// the dialog that adds or changes one
+    pub server_form: Option<crate::server_form::ServerForm>,
     /// the server has projects (an older one doesn't)
     pub projects_known: bool,
     /// the project being made in the "New project" dialog
@@ -451,7 +455,7 @@ impl App {
     }
 
     /// Runs `work` on a thread; what it returns arrives as an event.
-    fn spawn(&self, work: impl FnOnce() -> Event + Send + 'static) {
+    pub(crate) fn spawn(&self, work: impl FnOnce() -> Event + Send + 'static) {
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         std::thread::spawn(move || {
             let _ = tx.send(work());
@@ -1536,6 +1540,11 @@ impl App {
                 if let Some(p) = self.s.new_project.as_mut() {
                     p.busy = false;
                     p.error = Some(e);
+                }
+            }
+            Event::ServerFormPath(field, path) => {
+                if let Some(path) = path {
+                    self.server_form_path(field, path);
                 }
             }
             Event::ProjectFiles(files) => {

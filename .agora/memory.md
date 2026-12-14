@@ -32,7 +32,8 @@
 - Local model servers (2026-12-13, commit 6bd59ba, design "running and sharing local model servers"): app side of
   plan steps 1–3 + a first settings section in `local_servers.rs`/`bridge.rs`. Server side on Agora's branch
   `desktop-local-servers` (merged into master 2026-12-13, cc64593). E2E:
-  /home/agora/shared-models-test/local-servers-e2e.sh. Open: tray icon, add/edit form, "starting…" in the chat.
+  /home/agora/shared-models-test/local-servers-e2e.sh. Open: tray icon, "starting…" in the chat. Add/edit form: `server_form.rs`
+  (2026-12-14); edits `s.local_servers` + `apply_settings()` = live, no restart.
   Rust's empty float `sum()` is -0.0 (shows "-0 GB"): fold from 0.0.
 - macOS CI pitfalls: Python's `http.server.HTTPServer` hangs in its bind (getfqdn) — test stand-ins use
   `socketserver.TCPServer`; ports from `bind(:0)` can repeat unless the listeners are held together. macOS jobs

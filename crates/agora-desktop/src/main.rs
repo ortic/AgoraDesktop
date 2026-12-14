@@ -13,6 +13,7 @@ mod markdown;
 mod panels;
 #[cfg(test)]
 mod screenshots;
+mod server_form;
 mod theme;
 
 use std::fs::{self, File};

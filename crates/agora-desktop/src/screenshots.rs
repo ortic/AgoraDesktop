@@ -267,6 +267,43 @@ fn settings() {
     save(&mut h, "settings");
 }
 
+/// The dialog that adds a local model server, over the settings; and changing one.
+#[test]
+fn local_server_form() {
+    let _lock = render_lock();
+    let mut s = signed_in();
+    s.settings_open = true;
+    s.policy.share_models = true;
+    let existing = agora_core::local_servers::ServerConfig {
+        id: "qwen3-tts".into(),
+        kind: agora_core::local_servers::Kind::Speech,
+        model: "qwen3-tts".into(),
+        cwd: "/home/ada/local-ai/qwen3-tts".into(),
+        command: ".venv/bin/python".into(),
+        args: vec!["server.py".into(), "--host".into(), "127.0.0.1".into(), "--port".into(), "8081".into()],
+        base_url: "http://127.0.0.1:8081/v1".into(),
+        health: "http://127.0.0.1:8081/health".into(),
+        gpu_gb: 6.0,
+        shared: true,
+        ..Default::default()
+    };
+    s.local_servers = vec![existing];
+    s.gpu_budget_gb = 60.0;
+    let mut form = crate::server_form::ServerForm::new(&s.local_servers);
+    form.cfg.model = "gemma3-27b".into();
+    form.cfg.id = "gemma3-27b".into();
+    form.cfg.cwd = "/home/ada/local-ai/llama".into();
+    form.args = form.args.replace("model.gguf", "models/gemma-3-27b-Q4_K_M.gguf").replace("MODEL", "gemma3-27b");
+    form.cfg.gpu_gb = 20.0;
+    form.cfg.shared = true;
+    let edit = crate::server_form::ServerForm::edit(0, &s.local_servers[0]);
+    s.server_form = Some(form);
+    let mut h = harness(s, false);
+    save(&mut h, "local-server-add");
+    h.state_mut().s.server_form = Some(edit);
+    save(&mut h, "local-server-edit");
+}
+
 #[test]
 fn new_project() {
     let _lock = render_lock();

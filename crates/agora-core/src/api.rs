@@ -146,6 +146,34 @@ pub struct ChatDetail {
     pub messages: Vec<Message>,
     /// answers being written right now
     pub live: Vec<String>,
+    /// messages typed while an answer is written, kept by the server (`None`: a server without it)
+    pub queue: Option<QueueInfo>,
+}
+
+/// A chat's queue on the server: it sends the messages together when the answer ends.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct QueueInfo {
+    pub items: Vec<QueueItem>,
+    /// why they wait for the person instead ("stopped": the answer was stopped)
+    pub held: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct QueueItem {
+    pub id: String,
+    pub text: String,
+    /// the files sent with it (name, mediaType, size)
+    pub files: Vec<Value>,
+}
+
+/// What a change to the queue answers: the queue, and whether an answer was started for it.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct QueueChange {
+    pub queue: QueueInfo,
+    pub started: bool,
 }
 
 /// A sign-in the person confirms in their browser.
@@ -515,6 +543,28 @@ impl Client {
             o.insert("messageId".into(), Value::String(message.to_string()));
         }
         self.events("POST", &format!("/chats/{chat_id}/regenerate"), Some(&body), on_event)
+    }
+
+    /// Puts a message in the chat's queue on the server, which sends it when the answer ends
+    /// (`now`: what waits goes out at once).
+    pub fn queue_add(&self, chat_id: &str, msg: &SendMessage, now: bool) -> ApiResult<QueueChange> {
+        let mut body = serde_json::to_value(msg).unwrap_or_default();
+        if let Some(o) = body.as_object_mut() {
+            o.remove("parentId");
+            o.remove("command");
+            o.insert("send".into(), Value::Bool(now));
+        }
+        self.post(&format!("/chats/{chat_id}/queue"), &body)
+    }
+
+    /// Sends what waits in the chat's queue now.
+    pub fn queue_send(&self, chat_id: &str) -> ApiResult<QueueChange> {
+        self.post(&format!("/chats/{chat_id}/queue/send"), &Value::Null)
+    }
+
+    /// Takes a message out of the chat's queue.
+    pub fn queue_remove(&self, chat_id: &str, item: &str) -> ApiResult<QueueChange> {
+        self.json("DELETE", &format!("/chats/{chat_id}/queue/{item}"), None)
     }
 
     /// Follows an answer that is being written (after a restart of the app).

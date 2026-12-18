@@ -280,14 +280,21 @@ impl App {
                 theme::card(ui.visuals()).inner_margin(egui::Margin::symmetric(8, 5)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.label(
-                        RichText::new(if self.s.held { "Waiting to be sent (the answer was stopped):" } else { "Sent when the answer ends:" }).small().weak(),
+                        RichText::new(match (self.s.held, self.s.held_why.as_deref()) {
+                            (true, Some(why)) if why != "stopped" => format!("Not sent ({why}); waiting for you:"),
+                            (true, _) => "Waiting to be sent (the answer was stopped):".to_string(),
+                            _ => "Sent when the answer ends:".to_string(),
+                        })
+                        .small()
+                        .weak(),
                     );
                     for (n, q) in self.s.queued.iter().enumerate() {
                         ui.horizontal(|ui| {
                             if ui.small_button("×").on_hover_text("Don't send this").clicked() {
                                 remove = Some(n);
                             }
-                            ui.add(egui::Label::new(RichText::new(q).small()).truncate());
+                            let text = if q.text.trim().is_empty() { format!("{} file(s)", q.files) } else { q.text.clone() };
+                            ui.add(egui::Label::new(RichText::new(text).small()).truncate());
                         });
                     }
                     if !busy && ui.small_button("Send now").clicked() {
@@ -295,10 +302,7 @@ impl App {
                     }
                 });
                 if let Some(n) = remove {
-                    self.s.queued.remove(n);
-                    if self.s.queued.is_empty() {
-                        self.s.held = false;
-                    }
+                    self.unqueue(n);
                 }
                 if now {
                     self.send_queued(None);

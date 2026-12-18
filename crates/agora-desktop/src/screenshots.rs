@@ -390,7 +390,7 @@ fn branches_server_approval_and_queue() {
     chat.pinned = true;
     chat.schedule = Some(json!({ "label": "daily 08:00", "next": "2026-12-14T08:00:00+01:00", "prompt": "Check CI" }));
     s.chat = chat;
-    s.queued = vec!["Also look at the logout test.".into()];
+    s.queued = vec![crate::app::Queued { id: None, text: "Also look at the logout test.".into(), files: 0 }];
     s.chats[0].answering = true;
     s.chats[2].unread = true;
     s.chats[3].schedule = Some(json!({ "label": "weekly" }));

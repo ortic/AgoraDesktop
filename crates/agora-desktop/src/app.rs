@@ -8,7 +8,9 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agora_core::api::{Attachment, ChatDetail, ChatSummary, Client, LoginStart, LoginState, Me, Message, Model, ProjectSummary, SendMessage, User};
+use agora_core::api::{
+    Attachment, ChatDetail, ChatSummary, Client, LoginStart, LoginState, Me, Message, Model, ProjectSummary, QueueChange, QueueInfo, SendMessage, User,
+};
 use agora_core::bridge::{Bridge, BridgeEvent};
 use agora_core::commands::{self, Command};
 use agora_core::config::{self, Config, Paths};
@@ -73,6 +75,8 @@ pub enum Event {
     Undone(Result<Vec<String>, String>),
     /// The open chat again from the server (after an answer, a branch, a waiting call).
     Refreshed(String, Result<ChatDetail, String>),
+    /// the queue of a chat after a change (the text of a message given back when it failed)
+    Queue(String, Result<QueueChange, String>, Option<String>),
     /// The chats with a tool call waiting for the person.
     Waiting(Vec<String>),
     /// What the composer offers besides the models: connected knowledge sources, tools of
@@ -283,10 +287,15 @@ pub struct State {
     pub chat_filter: String,
     /// chats with a tool call waiting for the person
     pub waiting: HashSet<String>,
-    /// messages typed while an answer is written: sent together when it ends
-    pub queued: Vec<String>,
-    /// the answer was stopped: what is queued waits to be sent by hand
+    /// messages typed while an answer is written: sent together when it ends. Kept by the server
+    /// (which sends them, also when the app is closed) when it can; otherwise here.
+    pub queued: Vec<Queued>,
+    /// what is queued waits to be sent by hand: the answer was stopped, or sending it failed
     pub held: bool,
+    /// why it waits ("stopped", or what went wrong)
+    pub held_why: Option<String>,
+    /// the server keeps the open chat's queue (it gave one with the chat)
+    pub server_queue: bool,
     /// a sent message being edited (a new branch): its id and text
     pub editing: Option<(String, String)>,
     /// search the connected knowledge sources
@@ -735,6 +744,8 @@ impl App {
         self.s.editing = None;
         self.s.queued.clear();
         self.s.held = false;
+        self.s.held_why = None;
+        self.s.server_queue = false;
         self.s.focus_input = true;
     }
 
@@ -748,6 +759,8 @@ impl App {
         self.s.editing = None;
         self.s.queued.clear();
         self.s.held = false;
+        self.s.held_why = None;
+        self.s.server_queue = false;
         if let Some(c) = self.s.chats.iter_mut().find(|c| c.id == id) {
             c.unread = false;
         }
@@ -1098,10 +1111,20 @@ impl App {
                 }
             }
         }
+        let busy = self.s.chat.streaming.is_some();
+        // the server keeps the queue: it sends it when the answer ends (at once when none is written)
+        if self.s.server_queue
+            && (busy || !self.s.queued.is_empty())
+            && let Some(chat) = self.s.chat.id.clone()
+        {
+            self.s.input.clear();
+            self.enqueue(chat, content, !busy);
+            return;
+        }
         // while an answer is written: sent together when it ends
-        if self.s.chat.streaming.is_some() {
+        if busy {
             if !content.trim().is_empty() {
-                self.s.queued.push(content);
+                self.s.queued.push(Queued { id: None, text: content, files: 0 });
                 self.s.input.clear();
             }
             return;
@@ -1114,15 +1137,56 @@ impl App {
         self.post(content, None);
     }
 
+    /// Puts a message (with the files attached) in the server's queue of the chat.
+    fn enqueue(&mut self, chat: String, content: String, now: bool) {
+        let Some(client) = self.client.clone() else { return };
+        let msg = self.message_options(content.clone(), None, None);
+        self.s.attachments.clear();
+        self.spawn(move || Event::Queue(chat.clone(), client.queue_add(&chat, &msg, now).map_err(|e| e.to_string()), Some(content)));
+    }
+
     /// Sends what is queued (and `more`) as one message.
     pub fn send_queued(&mut self, more: Option<String>) {
-        let mut all = std::mem::take(&mut self.s.queued);
+        if self.s.server_queue {
+            let (Some(client), Some(chat)) = (self.client.clone(), self.s.chat.id.clone()) else { return };
+            self.spawn(move || Event::Queue(chat.clone(), client.queue_send(&chat).map_err(|e| e.to_string()), None));
+            return;
+        }
+        let mut all: Vec<String> = std::mem::take(&mut self.s.queued).into_iter().map(|q| q.text).collect();
         all.extend(more);
         self.s.held = false;
+        self.s.held_why = None;
         let text = all.into_iter().filter(|t| !t.trim().is_empty()).collect::<Vec<_>>().join("\n\n");
         if !text.is_empty() || !self.s.attachments.is_empty() {
             self.post(text, None);
         }
+    }
+
+    /// Takes the `n`th message out of the queue.
+    pub fn unqueue(&mut self, n: usize) {
+        let Some(q) = self.s.queued.get(n) else { return };
+        if let (true, Some(item), Some(client), Some(chat)) = (self.s.server_queue, q.id.clone(), self.client.clone(), self.s.chat.id.clone()) {
+            self.spawn(move || Event::Queue(chat.clone(), client.queue_remove(&chat, &item).map_err(|e| e.to_string()), None));
+            return;
+        }
+        self.s.queued.remove(n);
+        if self.s.queued.is_empty() {
+            self.s.held = false;
+            self.s.held_why = None;
+        }
+    }
+
+    /// The server's queue of the open chat.
+    fn show_queue(&mut self, q: &QueueInfo) {
+        self.s.server_queue = true;
+        self.s.queued = q.items.iter().map(|i| Queued { id: Some(i.id.clone()), text: i.text.clone(), files: i.files.len() }).collect();
+        self.s.held = q.held.is_some();
+        self.s.held_why = q.held.clone();
+    }
+
+    /// Whether the server is about to send the open chat's queue (the app then looks for the answer).
+    fn queue_goes(&self) -> bool {
+        self.s.server_queue && !self.s.queued.is_empty() && !self.s.held && self.s.chat.streaming.is_none() && !self.s.chat.loading
     }
 
     /// The options of the next message: model, switches, the tools of this computer.
@@ -1292,8 +1356,10 @@ impl App {
     }
 
     pub fn stop(&mut self) {
+        // what is queued waits for the person (the server holds it too)
         if !self.s.queued.is_empty() {
             self.s.held = true;
+            self.s.held_why = Some("stopped".into());
         }
         let (Some(client), Some(id)) = (self.client.clone(), self.s.chat.streaming.clone().filter(|id| !id.is_empty())) else { return };
         std::thread::spawn(move || {
@@ -1621,6 +1687,26 @@ impl App {
                     Err(e) => self.s.notice = Some(e),
                 }
             }
+            Event::Queue(chat, result, text) => {
+                if self.s.chat.id.as_deref() != Some(&chat) {
+                    return;
+                }
+                match result {
+                    Ok(change) => {
+                        self.show_queue(&change.queue);
+                        if change.started {
+                            self.refresh_chat();
+                        }
+                    }
+                    Err(e) => {
+                        self.s.chat.error = Some(e);
+                        // back in the message box, to be sent again
+                        if let Some(t) = text.filter(|_| self.s.input.trim().is_empty()) {
+                            self.s.input = t;
+                        }
+                    }
+                }
+            }
             Event::Waiting(chats) => {
                 let now: HashSet<String> = chats.into_iter().collect();
                 let focused = self.ctx.input(|i| i.focused);
@@ -1652,7 +1738,7 @@ impl App {
                 // /continue or a schedule: the server starts answers by itself
                 let auto =
                     self.s.chat.schedule.is_some() || self.s.chat.continue_until.as_deref().is_some_and(|t| t > chrono::Utc::now().to_rfc3339().as_str());
-                if auto && self.s.chat.streaming.is_none() && !self.s.chat.loading {
+                if (auto || self.queue_goes()) && self.s.chat.streaming.is_none() && !self.s.chat.loading {
                     self.refresh_chat();
                     self.load_chats();
                 }
@@ -1727,8 +1813,17 @@ impl App {
                         // the other branches, and what the server finished the answer with
                         self.refresh_chat();
                     }
-                    if !self.s.queued.is_empty() && !self.s.held && !failed {
+                    if !self.s.queued.is_empty() && !self.s.held && !failed && !self.s.server_queue {
                         self.send_queued(None);
+                    }
+                    // the server sends its queue as the answer is stored: look again shortly, in case
+                    // the refresh above came before it
+                    if self.queue_goes() {
+                        let (Some(client), Some(id)) = (self.client.clone(), self.s.chat.id.clone()) else { return };
+                        self.spawn(move || {
+                            std::thread::sleep(Duration::from_millis(1500));
+                            Event::Refreshed(id.clone(), client.chat(&id).map_err(|e| e.to_string()))
+                        });
                     }
                 }
                 self.load_chats();
@@ -1972,6 +2067,9 @@ impl App {
         self.s.chat.pinned = c.pinned;
         self.s.chat.continue_until = c.settings["continueUntil"].as_str().map(String::from);
         self.s.chat.schedule = Some(c.settings["schedule"].clone()).filter(|s| s.is_object());
+        if let Some(q) = &detail.queue {
+            self.show_queue(q);
+        }
     }
 
     pub fn decide(&mut self, decision: Decision) {
@@ -1983,6 +2081,16 @@ impl App {
     pub fn open_in_browser(&self, path: &str) {
         self.ctx.open_url(egui::OpenUrl::new_tab(format!("{}{path}", self.s.server)));
     }
+}
+
+/// A message waiting to be sent when the answer ends.
+#[derive(Debug, Clone, Default)]
+pub struct Queued {
+    /// its id in the server's queue (`None`: kept here)
+    pub id: Option<String>,
+    pub text: String,
+    /// files sent with it (the server's queue)
+    pub files: usize,
 }
 
 /// The messages from the start of the chat to the branch being shown.
@@ -2142,6 +2250,7 @@ mod tests {
                 msg("a2b", Some("u2"), "assistant"),
             ],
             live: vec![],
+            queue: None,
         };
         let ids: Vec<String> = branch(&detail).into_iter().map(|m| m.id).collect();
         assert_eq!(ids, ["u1", "a1", "u2", "a2b"]);

@@ -94,6 +94,7 @@ fn signed_in() -> State {
                 name: name.to_string(),
                 mine: *mine,
                 owner: "Grace Hopper".into(),
+                last_chat_at: Some(if *mine { "2026-12-20T10:00:00Z" } else { "2026-12-19T10:00:00Z" }.into()),
                 ..Default::default()
             })
             .collect(),

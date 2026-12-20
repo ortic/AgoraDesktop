@@ -101,6 +101,8 @@ pub struct ProjectSummary {
     /// made by the person signed in
     pub mine: bool,
     pub owner: String,
+    /// when the person's own chats in it were last active (RFC 3339; none yet, or an older server)
+    pub last_chat_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]

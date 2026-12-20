@@ -1,7 +1,7 @@
 //! The conversation: messages with what the model did (thinking, searches, tool calls on
 //! this computer), and the box messages are written in.
 
-use agora_core::api::Message;
+use agora_core::api::{Message, ProjectSummary};
 use egui::{Align, Key, Layout, Modifiers, RichText, Ui};
 use serde_json::Value;
 
@@ -246,7 +246,47 @@ impl App {
                 can.push("use your local connectors");
             }
             ui.weak(if can.is_empty() { "Ask anything.".to_string() } else { format!("Ask anything. On this computer the model can {}.", list(&can)) });
+            self.recent_projects_ui(ui);
         });
+    }
+
+    /// The projects the person chatted in last, as buttons: one click starts the new chat in one
+    /// (the chosen one again: without a project).
+    fn recent_projects_ui(&mut self, ui: &mut Ui) {
+        if !self.s.projects_known || self.s.chat.id.is_some() {
+            return;
+        }
+        let recent = recent_projects(&self.s.projects);
+        if recent.is_empty() {
+            return;
+        }
+        ui.add_space(12.0);
+        let mut chosen = None;
+        // centred: the row is measured in a first pass, then drawn with the space before it
+        let gap = ui.spacing().item_spacing.x;
+        let width: f32 = recent
+            .iter()
+            .map(|p| {
+                let text =
+                    egui::WidgetText::from(RichText::new(&p.name).small()).into_galley(ui, Some(egui::TextWrapMode::Truncate), 180.0, egui::TextStyle::Button);
+                text.size().x + 2.0 * ui.spacing().button_padding.x
+            })
+            .sum::<f32>()
+            + gap * (recent.len().saturating_sub(1)) as f32;
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(((ui.available_width() - width) / 2.0).max(0.0));
+            for p in &recent {
+                let on = self.s.chat.project_id.as_deref() == Some(p.id.as_str());
+                let hint = if on { "Start the chat without a project".to_string() } else { format!("Start the chat in {}", p.name) };
+                let b = ui.add(egui::Button::new(RichText::new(&p.name).small()).selected(on).truncate().corner_radius(10.0)).on_hover_text(hint);
+                if b.clicked() {
+                    chosen = Some(if on { None } else { Some(p.id.clone()) });
+                }
+            }
+        });
+        if let Some(p) = chosen {
+            self.set_chat_project(p);
+        }
     }
 
     fn composer_ui(&mut self, ui: &mut Ui) {
@@ -997,4 +1037,30 @@ pub fn diff_block(ui: &mut Ui, id: egui::Id, diff: &str) {
             }
         });
     });
+}
+
+/// Projects shown as buttons on a new chat.
+const RECENT_PROJECTS: usize = 5;
+
+/// The projects with the person's most recently active chats, newest first.
+fn recent_projects(projects: &[ProjectSummary]) -> Vec<ProjectSummary> {
+    let mut recent: Vec<ProjectSummary> = projects.iter().filter(|p| p.last_chat_at.is_some()).cloned().collect();
+    recent.sort_by(|a, b| b.last_chat_at.cmp(&a.last_chat_at));
+    recent.truncate(RECENT_PROJECTS);
+    recent
+}
+
+#[cfg(test)]
+mod recent_tests {
+    use super::*;
+
+    #[test]
+    fn newest_first_without_unused() {
+        let p = |id: &str, at: Option<&str>| ProjectSummary { id: id.into(), last_chat_at: at.map(Into::into), ..Default::default() };
+        let list = [p("a", Some("2026-12-20T10:00:00Z")), p("b", None), p("c", Some("2026-12-20T12:00:00Z"))];
+        let ids: Vec<String> = recent_projects(&list).into_iter().map(|p| p.id).collect();
+        assert_eq!(ids, ["c", "a"]);
+        let many: Vec<ProjectSummary> = (0..8).map(|i| p(&i.to_string(), Some(&format!("2026-12-0{}T00:00:00Z", i + 1)))).collect();
+        assert_eq!(recent_projects(&many).len(), RECENT_PROJECTS);
+    }
 }

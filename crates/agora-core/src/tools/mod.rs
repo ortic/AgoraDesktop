@@ -11,7 +11,7 @@ pub mod wsl;
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -110,6 +110,8 @@ pub enum HostEvent {
     Connectors(Vec<ConnectorState>),
     /// A line about the dev container (starting, pulling an image, …).
     Workspace(String),
+    /// Something went through the SSH bridge, or it was opened, closed or ended.
+    Bridge,
 }
 
 struct McpEntry {
@@ -136,6 +138,8 @@ pub struct Host {
     servers: crate::local_servers::Manager,
     /// the Ollama of this computer, started when it doesn't run
     ollama: crate::ollama_server::Supervisor,
+    /// commands on hosts this computer reaches, while the person has it open
+    ssh: crate::ssh_bridge::SshBridge,
     events: Box<dyn Fn(HostEvent) + Send + Sync>,
 }
 
@@ -156,12 +160,44 @@ impl Host {
             sharing: RwLock::new(Default::default()),
             servers: crate::local_servers::Manager::new(),
             ollama,
+            ssh: Default::default(),
             events: Box::new(events),
         }
     }
 
     pub fn policy(&self) -> Policy {
         self.policy.read().expect("policy").clone()
+    }
+
+    /// The SSH bridge: what goes through it, and ending single commands.
+    pub fn ssh(&self) -> &crate::ssh_bridge::SshBridge {
+        &self.ssh
+    }
+
+    /// Opens the SSH bridge, if the organization grants it; tell the server with
+    /// [`crate::bridge::Bridge::announce_ssh`].
+    pub fn open_ssh(&self) -> bool {
+        if self.policy().bridge.is_none() {
+            return false;
+        }
+        self.ssh.open();
+        (self.events)(HostEvent::Bridge);
+        true
+    }
+
+    /// Closes the SSH bridge: what runs is ended, and what was allowed is asked about again.
+    pub fn close_ssh(&self) {
+        self.ssh.close();
+        self.allowed.lock().expect("allowed").retain(|k| k.split('|').nth(1) != Some("bridge"));
+        (self.events)(HostEvent::Bridge);
+    }
+
+    /// Ends the SSH bridge for one chat; it stays open for others.
+    pub fn end_ssh_chat(&self, chat: &str) {
+        self.ssh.end_chat(chat);
+        let of_chat = format!("{chat}|bridge|");
+        self.allowed.lock().expect("allowed").retain(|k| !k.starts_with(&of_chat));
+        (self.events)(HostEvent::Bridge);
     }
 
     /// Which Ollama models the person shares; tell the server with [`crate::bridge::Bridge::announce_models`].
@@ -257,6 +293,9 @@ impl Host {
         *self.policy.write().expect("policy") = policy.clone();
         if policy.browser.is_none() {
             *self.browser.lock().expect("browser") = None;
+        }
+        if policy.bridge.is_none() && self.ssh.is_open() {
+            self.close_ssh();
         }
         if let Some(code) = &policy.code {
             let mut ws = self.workspace.lock().expect("workspace");
@@ -409,6 +448,7 @@ impl Host {
             }
             "code" if policy.code.is_some() => None,
             "browser" if policy.browser.is_some() => None,
+            "bridge" if policy.bridge.is_some() => return self.run_bridge(call, &policy, ctx),
             _ => return ToolOutput::error("This isn't enabled for the account signed in on this computer."),
         };
         // the stricter of what the server says and what this app's copy of the policy says
@@ -431,6 +471,83 @@ impl Host {
             "code" => self.run_code(call, &policy, ctx),
             "browser" => self.run_browser(call, &policy),
             _ => self.run_connector(call, &policy, ctx),
+        }
+    }
+
+    /// A command for a host this computer reaches. Everything asked for while the bridge is
+    /// open shows in its log, also what is declined.
+    fn run_bridge(&self, call: &Call, policy: &Policy, ctx: &CallCtx) -> ToolOutput {
+        let Some(rules) = &policy.bridge else { return ToolOutput::error("The SSH bridge isn't enabled.") };
+        let changed = || (self.events)(HostEvent::Bridge);
+        let text = |key: &str| call.input[key].as_str().unwrap_or_default();
+        match call.tool.as_str() {
+            "bridge_hosts" => {
+                let ended = match self.ssh.begin(ctx.id, ctx.chat, "", "List the hosts this computer knows", "") {
+                    Ok(e) => e,
+                    Err(refused) => return refused,
+                };
+                let out = self.ssh.hosts(ctx.id, rules, [ctx.cancel, &ended]);
+                changed();
+                out
+            }
+            "bridge_ssh" => {
+                let target = match crate::ssh_bridge::Target::of(&call.input) {
+                    Ok(t) => t,
+                    Err(e) => return ToolOutput::error(e),
+                };
+                if !rules.host_allowed(&target.host) {
+                    return ToolOutput::error(format!("{} isn't among the hosts the organization allows for the SSH bridge.", target.host));
+                }
+                if text("command").trim().is_empty() {
+                    return ToolOutput::error("The command is empty.");
+                }
+                let ended = match self.ssh.begin(ctx.id, ctx.chat, &target.label(), text("command"), text("stdin")) {
+                    Ok(e) => e,
+                    Err(refused) => return refused,
+                };
+                changed();
+                // allowing it in the chat covers this host (and user), not every host
+                let key = format!("{}|bridge|{}", call.chat_id, target.label());
+                let ask = call.approval != "auto" || rules.approval != "auto";
+                if ask && !self.allowed.lock().expect("allowed").contains(&key) {
+                    // the question goes when the bridge is ended here, and when the answer is stopped
+                    let answered = AtomicBool::new(false);
+                    let decision = std::thread::scope(|s| {
+                        s.spawn(|| {
+                            while !answered.load(Ordering::SeqCst) {
+                                if ctx.cancel.load(Ordering::SeqCst) {
+                                    ended.store(true, Ordering::SeqCst);
+                                }
+                                std::thread::sleep(Duration::from_millis(50));
+                            }
+                        });
+                        let d = self.approver.ask(&describe(call, None), &ended);
+                        answered.store(true, Ordering::SeqCst);
+                        d
+                    });
+                    match decision {
+                        Decision::Allow => {}
+                        Decision::AllowInChat => {
+                            self.allowed.lock().expect("allowed").insert(key);
+                        }
+                        // (`ssh` says how it ended)
+                        Decision::Deny if ended.load(Ordering::SeqCst) => {}
+                        Decision::Deny => {
+                            self.ssh.finish(ctx.id, crate::ssh_bridge::Status::Declined);
+                            changed();
+                            return ToolOutput::denied("The user declined this action.");
+                        }
+                    }
+                }
+                // (it may have been ended while the person was asked: `ssh` looks at both flags)
+                let out = self.ssh.ssh(ctx.id, &target, &call.input, policy.general.tool_timeout_secs, [ctx.cancel, &ended], &|t| {
+                    changed();
+                    (ctx.progress)(t);
+                });
+                changed();
+                out
+            }
+            _ => ToolOutput::error("This version of Agora Desktop doesn't know this tool."),
         }
     }
 
@@ -494,6 +611,12 @@ impl Host {
 
     /// Closes the browser and stops the connectors (the app is closing or signing out).
     pub fn shutdown(&self) {
+        // the commands on other hosts end before the app does
+        self.close_ssh();
+        let until = std::time::Instant::now() + Duration::from_secs(2);
+        while self.ssh.active() > 0 && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
         *self.browser.lock().expect("browser") = None;
         self.connectors.lock().expect("connectors").clear();
         self.allowed.lock().expect("allowed").clear();
@@ -520,6 +643,11 @@ pub fn describe(call: &Call, connector: Option<&str>) -> ApprovalRequest {
             "Type in the browser".to_string(),
             format!("Into field [{}]: {}{}", call.input["ref"], text("text"), if call.input["submit"].as_bool().unwrap_or(false) { "  ⏎" } else { "" }),
         ),
+        ("bridge", "bridge_ssh") => {
+            let port = call.input["port"].as_u64().map(|p| format!(" (port {p})")).unwrap_or_default();
+            let stdin = if text("stdin").is_empty() { String::new() } else { format!("\n\nIts input:\n{}", text("stdin")) };
+            (format!("Run on {}{port} over SSH, from this computer", text("host")), format!("{}{stdin}", text("command")))
+        }
         ("connector", tool) => (format!("{}: {tool}", connector.unwrap_or("Connector")), pretty(&call.input)),
         (_, tool) => (tool.to_string(), pretty(&call.input)),
     };
@@ -607,6 +735,71 @@ mod tests {
         assert_eq!(out.status, "error");
         assert!(out.content.contains("No project folder"));
         assert_eq!(approver.1.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_bridge_only_runs_while_it_is_open() {
+        let (h, approver) = host(Decision::Deny);
+        let cancel = AtomicBool::new(false);
+        let ctx = CallCtx { id: "1", chat: "chat", message: "m", cancel: &cancel, progress: &|_| {} };
+        let ssh = |host: &str| call("bridge", "bridge_ssh", json!({ "host": host, "command": "uptime" }));
+        // not granted: it can't even be opened
+        assert!(!h.open_ssh() && h.run(&ssh("web-1"), &ctx).is_error);
+        let rules = crate::protocol::BridgePolicy { hosts: vec!["web-*".into()], approval: "ask".into() };
+        h.set_policy(Policy { desktop: true, bridge: Some(rules), ..Default::default() });
+        assert!(h.run(&ssh("web-1"), &ctx).content.contains("closed"));
+        assert!(h.open_ssh());
+        assert!(h.run(&ssh("db"), &ctx).content.contains("isn't among the hosts"));
+        assert!(h.run(&ssh("-oProxyCommand=x"), &ctx).is_error);
+        assert!(approver.1.lock().unwrap().is_empty());
+        // asked although the server says auto, and the log has it
+        assert_eq!(h.run(&ssh("web-1"), &ctx).status, "denied");
+        assert_eq!(approver.1.lock().unwrap().as_slice(), ["Run on web-1 over SSH, from this computer"]);
+        h.ssh().read(|e, _| assert_eq!((e.len(), e[0].status, e[0].host.as_str()), (1, crate::ssh_bridge::Status::Declined, "web-1")));
+        h.end_ssh_chat("chat");
+        assert!(h.run(&ssh("web-1"), &ctx).content.contains("this chat"));
+        assert_eq!(approver.1.lock().unwrap().len(), 1);
+        // withdrawn by the organization: closed
+        h.set_policy(Policy { desktop: true, ..Default::default() });
+        assert!(!h.ssh().is_open());
+    }
+
+    /// Nobody answers: only the end of the bridge or of the answer takes the question away.
+    struct Nobody;
+    impl Approver for Nobody {
+        fn ask(&self, _: &ApprovalRequest, cancel: &AtomicBool) -> Decision {
+            while !cancel.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Decision::Deny
+        }
+    }
+
+    #[test]
+    fn a_bridge_question_goes_with_the_answer_or_the_bridge() {
+        let dir = std::env::temp_dir().join(format!("agora-host-nobody-{}", std::process::id()));
+        let h = Host::new(Paths { config_dir: dir.join("c"), data_dir: dir.join("d") }, Arc::new(Nobody), |_| {});
+        h.set_policy(Policy { desktop: true, bridge: Some(Default::default()), ..Default::default() });
+        for how in ["answer", "chat", "bridge"] {
+            h.open_ssh();
+            let cancel = AtomicBool::new(false);
+            let out = std::thread::scope(|s| {
+                s.spawn(|| {
+                    while h.ssh().active() == 0 {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    match how {
+                        "answer" => cancel.store(true, Ordering::SeqCst),
+                        "chat" => h.end_ssh_chat("chat"),
+                        _ => h.close_ssh(),
+                    }
+                });
+                let ctx = CallCtx { id: how, chat: "chat", message: "m", cancel: &cancel, progress: &|_| {} };
+                h.run(&call("bridge", "bridge_ssh", json!({ "host": "web-1", "command": "uptime" })), &ctx)
+            });
+            assert_eq!((out.status, h.ssh().active()), ("denied", 0), "{how}");
+            h.ssh().read(|e, _| assert_eq!(e[0].status, crate::ssh_bridge::Status::Ended, "{how}"));
+        }
     }
 
     #[test]

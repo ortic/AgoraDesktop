@@ -77,6 +77,18 @@ impl App {
                 if side.clicked() {
                     self.s.side_open = !self.s.side_open;
                 }
+                // open wherever one looks: also with the panel hidden
+                if self.host.ssh().is_open() {
+                    let n = self.host.ssh().active();
+                    let text = if n > 0 { format!("SSH bridge: {n} running") } else { "SSH bridge open".to_string() };
+                    if ui
+                        .add(egui::Button::new(RichText::new(text).small().color(theme::WARN)).small())
+                        .on_hover_text("Chats can run commands on hosts through this computer. Click to see them, and to end them.")
+                        .clicked()
+                    {
+                        self.s.bridge_log_open = true;
+                    }
+                }
                 let name = self.current_model().map(|m| m.name.clone()).unwrap_or_else(|| "Choose a model".into());
                 let before = self.s.model.clone();
                 egui::ComboBox::from_id_salt("model").selected_text(name).show_ui(ui, |ui| {
@@ -895,7 +907,7 @@ fn tool_part(ui: &mut Ui, id: egui::Id, part: &Value, live: bool, show: &mut Sho
     let text = |key: &str| part[key].as_str().unwrap_or_default();
     let (tool, status) = (text("tool"), text("status"));
     let icon = match text("feature") {
-        "code" => Icon::Terminal,
+        "code" | "bridge" => Icon::Terminal,
         "browser" => Icon::Globe,
         _ => Icon::Plug,
     };
@@ -911,7 +923,7 @@ fn tool_part(ui: &mut Ui, id: egui::Id, part: &Value, live: bool, show: &mut Sho
         let header = ui
             .horizontal(|ui| {
                 ui.add(icon.image(ui));
-                let label = if tool == "run_command" { RichText::new(&summary).monospace() } else { RichText::new(&summary) };
+                let label = if matches!(tool, "run_command" | "bridge_ssh") { RichText::new(&summary).monospace() } else { RichText::new(&summary) };
                 ui.add(egui::Label::new(label).truncate());
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| match status {
                     "running" if running => {
@@ -1013,7 +1025,7 @@ fn clip(s: &str, max: usize) -> String {
     if s.chars().count() > max { s.chars().take(max).collect::<String>() + "\n…" } else { s.to_string() }
 }
 
-fn output_block(ui: &mut Ui, id: egui::Id, output: &str, follow: bool) {
+pub fn output_block(ui: &mut Ui, id: egui::Id, output: &str, follow: bool) {
     theme::code_frame(ui.visuals()).show(ui, |ui| {
         ui.set_width(ui.available_width());
         egui::ScrollArea::both().id_salt(id).max_height(260.0).stick_to_bottom(follow).show(ui, |ui| {

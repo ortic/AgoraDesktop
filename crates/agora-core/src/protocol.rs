@@ -14,6 +14,8 @@ pub struct Policy {
     pub code: Option<CodePolicy>,
     /// Browser automation, when granted.
     pub browser: Option<BrowserPolicy>,
+    /// The SSH bridge, when granted (see [`crate::ssh_bridge`]).
+    pub bridge: Option<BridgePolicy>,
     pub connectors: Vec<Connector>,
     /// May work in a cloud environment on the server instead of on this computer.
     pub cloud: bool,
@@ -123,6 +125,25 @@ impl BrowserPolicy {
     }
 }
 
+/// The SSH bridge: commands on hosts this computer reaches, while the person has it open.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BridgePolicy {
+    /// Allowed hosts, by the name ssh is given (`*` matches any run of characters; empty: any).
+    pub hosts: Vec<String>,
+    /// `ask` or `auto`
+    pub approval: String,
+}
+
+impl BridgePolicy {
+    /// Whether commands may go to `host` (`user@host` or `host`).
+    pub fn host_allowed(&self, host: &str) -> bool {
+        let host = host.trim();
+        let host = host.rsplit_once('@').map_or(host, |(_, h)| h).to_ascii_lowercase();
+        self.hosts.iter().all(|p| p.trim().is_empty()) || self.hosts.iter().any(|p| glob(&p.trim().to_ascii_lowercase(), &host))
+    }
+}
+
 /// A local connector the administrators defined: an MCP server this app starts or reaches.
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
@@ -171,7 +192,7 @@ pub struct Call {
     pub chat_id: String,
     #[serde(default)]
     pub message_id: String,
-    /// `code`, `browser` or `connector`
+    /// `code`, `browser`, `connector` or `bridge`
     pub feature: String,
     #[serde(default)]
     pub connector_id: Option<String>,
@@ -238,6 +259,15 @@ mod tests {
         let code = p.code.unwrap();
         assert!(!code.network && code.image_allowed("node:22") && !code.image_allowed("python:3"));
         assert_eq!(p.connectors[0].config["command"], "notes-mcp");
+    }
+
+    #[test]
+    fn bridge_hosts() {
+        let any = BridgePolicy::default();
+        assert!(any.host_allowed("root@anything"));
+        let some = BridgePolicy { hosts: vec!["*.example.ts.net".into(), "Web-*".into()], approval: "ask".into() };
+        assert!(some.host_allowed("deploy@db.example.ts.net") && some.host_allowed("web-1"));
+        assert!(!some.host_allowed("db") && !some.host_allowed("web-1@evil.example"));
     }
 
     #[test]

@@ -292,6 +292,10 @@ impl App {
             ui.add_space(6.0);
             self.connectors_ui(ui);
             ui.add_space(6.0);
+            if self.s.policy.bridge.is_some() {
+                self.bridge_ui(ui);
+                ui.add_space(6.0);
+            }
             self.activity_ui(ui);
         });
     }
@@ -447,7 +451,7 @@ impl App {
             for a in self.s.activity.iter().take(12) {
                 ui.horizontal(|ui| {
                     let icon = match a.feature.as_str() {
-                        "code" => Icon::Terminal,
+                        "code" | "bridge" => Icon::Terminal,
                         "browser" => Icon::Globe,
                         _ => Icon::Plug,
                     };
@@ -475,12 +479,15 @@ impl App {
                 ui.set_width(560.0);
                 ui.horizontal(|ui| {
                     let icon = match request.feature.as_str() {
-                        "code" => Icon::Terminal,
+                        "code" | "bridge" => Icon::Terminal,
                         "browser" => Icon::Globe,
                         _ => Icon::Plug,
                     };
                     ui.add(icon.sized(ui, IconSize::Large));
-                    ui.label(RichText::new("The model wants to").weak());
+                    // (the bridge is asked for by chats of the web app too)
+                    let chat = self.s.chats.iter().find(|c| c.id == request.chat_id && self.s.chat.id.as_deref() != Some(&c.id));
+                    let from = chat.map(|c| format!(" (in “{}”)", c.title)).unwrap_or_default();
+                    ui.add(egui::Label::new(RichText::new(format!("The model wants to{from}")).weak()).truncate());
                 });
                 ui.label(RichText::new(&request.title).strong().size(16.0));
                 ui.add_space(6.0);
@@ -504,6 +511,7 @@ impl App {
                     }
                     let what = match request.tool.as_str() {
                         "run_command" => "commands",
+                        "bridge_ssh" => "commands on this host",
                         "write_file" | "edit_file" => "this kind of change",
                         _ => "this",
                     };
@@ -1188,7 +1196,7 @@ fn centered_row(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
 }
 
 /// A titled card of the side panel.
-fn section(ui: &mut Ui, icon: Icon, title: &str, add: impl FnOnce(&mut Ui)) {
+pub fn section(ui: &mut Ui, icon: Icon, title: &str, add: impl FnOnce(&mut Ui)) {
     theme::card(ui.visuals()).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {

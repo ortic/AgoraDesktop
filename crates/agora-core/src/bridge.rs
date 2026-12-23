@@ -96,6 +96,11 @@ impl Bridge {
         announce(&self.host, &self.out, &self.announced, true);
     }
 
+    /// Tells the server whether the SSH bridge is open here (after the person opened or closed it).
+    pub fn announce_ssh(&self) {
+        let _ = self.out.send(ssh_message(&self.host).into());
+    }
+
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(t) = self.thread.take() {
@@ -108,6 +113,10 @@ impl Drop for Bridge {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+fn ssh_message(host: &Host) -> Value {
+    json!({ "type": "bridge", "open": host.ssh().is_open() })
 }
 
 fn tools_message(tools: &[(String, Vec<ToolInfo>)]) -> Value {
@@ -392,9 +401,13 @@ fn session(
                 // connectors start on a thread of their own: a slow one doesn't hold up calls
                 let (host, out, announced) = (host.clone(), out.clone(), announced.clone());
                 std::thread::spawn(move || {
-                    let share = policy.share_models;
+                    let (share, bridge) = (policy.share_models, policy.bridge.is_some());
                     let tools = host.set_policy(policy);
                     let _ = out.send(tools_message(&tools).into());
+                    // (it may have stayed open over a lost connection)
+                    if bridge {
+                        let _ = out.send(ssh_message(&host).into());
+                    }
                     // a server that doesn't know shared models has no use for the message
                     if share || announced.lock().expect("announced").as_ref().is_some_and(|m| !m.is_empty()) {
                         announce(&host, &out, &announced, true);

@@ -508,3 +508,63 @@ fn live_project() {
     assert_eq!(h.state().s.chats[0].project_id.as_deref(), Some(made.id.as_str()));
     save(&mut h, "live-project-chat");
 }
+
+/// The SSH bridge: closed and open in the side panel, its log, and the question before a command.
+#[test]
+fn ssh_bridge() {
+    use agora_core::protocol::BridgePolicy;
+    use agora_core::ssh_bridge::Status;
+    let _lock = render_lock();
+    let state = || {
+        let mut s = signed_in();
+        s.policy.bridge = Some(BridgePolicy { hosts: vec!["*.example.ts.net".into()], approval: "ask".into() });
+        s
+    };
+    let mut h = harness(state(), false);
+    save(&mut h, "bridge-closed");
+    h.state_mut().set_ssh_bridge(true);
+    // the organization's policy hasn't arrived at the tools: it stays closed
+    assert!(!h.state().host.ssh().is_open());
+    let host = h.state().host.clone();
+    host.set_policy(state().policy);
+    h.state_mut().set_ssh_bridge(true);
+    let ssh = host.ssh();
+    assert!(ssh.is_open());
+    let chat = h.state().s.chats[0].id.clone();
+    ssh.begin("b1", &chat, "deploy@web-1.example.ts.net", "systemctl status shop --no-pager", "").unwrap();
+    ssh.running("b1");
+    ssh.append("b1", "● shop.service - Shop\n     Active: failed (Result: exit-code)\n");
+    ssh.finish("b1", Status::Exited(3));
+    ssh.begin("b2", "elsewhere", "root@db.example.ts.net", "rm -rf /var/lib/postgresql", "").unwrap();
+    ssh.finish("b2", Status::Declined);
+    let ended = ssh.begin("b3", &chat, "deploy@web-1.example.ts.net", "journalctl -u shop -f", "").unwrap();
+    ssh.running("b3");
+    ssh.append("b3", "Dec 23 10:14:02 web-1 shop[812]: could not connect to db.example.ts.net:5432\n");
+    h.state_mut().s.bridge_log_open = true;
+    save(&mut h, "bridge-log");
+    {
+        use egui_kittest::kittest::Queryable;
+        h.get_by_label("End").click();
+        h.run_steps(2);
+    }
+    assert!(ended.load(std::sync::atomic::Ordering::SeqCst), "the End button ends the command");
+    ssh.finish("b3", Status::Ended);
+    h.state_mut().set_ssh_bridge(false);
+    assert!(!ssh.is_open());
+
+    let call = Call {
+        id: "1".into(),
+        chat_id: "c0".into(),
+        message_id: "a1".into(),
+        feature: "bridge".into(),
+        connector_id: None,
+        tool: "bridge_ssh".into(),
+        input: json!({ "host": "deploy@web-1.example.ts.net", "command": "sudo tee /etc/shop.conf >/dev/null && sudo systemctl restart shop", "stdin": "db = db.example.ts.net\n" }),
+        approval: "ask".into(),
+    };
+    let mut s = state();
+    let (tx, _rx) = std::sync::mpsc::channel();
+    s.approvals.push_back((describe(&call, None), tx));
+    let mut h = harness(s, true);
+    save(&mut h, "approve-bridge");
+}

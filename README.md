@@ -11,6 +11,8 @@ what only a program on the computer can do for a model:
 - **Local connectors.** [Model Context Protocol](https://modelcontextprotocol.io) servers on
   your computer (a program the app starts, or a local URL) give the model your local apps and
   resources.
+- **An SSH bridge.** A model that works elsewhere (a cloud environment on the server) runs commands
+  on hosts only your computer reaches, through your computer's own `ssh`: see [SSH bridge](#ssh-bridge).
 
 And one thing in the other direction:
 
@@ -93,7 +95,8 @@ Agora Desktop ── REST + SSE ──► Agora server ──► model
 The model's tool loop runs on the server. When a model calls a tool that needs the computer, the
 server sends the call down the app's WebSocket; the app checks it against the policy it was
 given, asks the person if the policy says so, runs it, and sends the result back. The server only
-offers a model the tools its user was granted, and only for messages sent from the app itself.
+offers a model the tools its user was granted, and only for messages sent from the app itself (the
+SSH bridge, while you have it open, also for messages from the web app).
 
 Signing in happens in the browser: the app shows a code, you confirm it in Agora's web app (so
 single sign-on works), and the app receives a token for this device. Devices are listed under
@@ -102,7 +105,7 @@ single sign-on works), and the app receives a token for this device. Devices are
 ## What is enforced where
 
 - **The server** decides what a model is offered: only tools of features the person was granted,
-  only for messages this app sent, and it refuses blocked sites before a call leaves. It records
+  only for messages this app sent (the SSH bridge excepted), and it refuses blocked sites and hosts before a call leaves. It records
   every call.
 - **The app** checks each call against the same policy again, asks you when the policy wants a
   confirmation, starts only allowed images and listed connectors, and leaves pages outside the
@@ -165,6 +168,31 @@ distribution than the chosen one is refused. *Start local connectors inside WSL 
 commands there through a login shell, with the connector's environment; `~/` in their arguments
 is the home folder in WSL. The browser always runs on Windows. `agora-agent` follows the same
 settings (`wsl`, `wsl_distro`, `wsl_connectors` in `config.toml`).
+
+## SSH bridge
+
+A cloud environment runs on the Agora server: it doesn't reach the hosts your computer reaches over
+Tailscale, a VPN, the local network or with your SSH keys. The bridge lets the model run commands
+there through your computer. Your organization grants it (*Administration → Desktop → SSH bridge*:
+for whom, which hosts, whether you confirm commands).
+
+1. *This computer → SSH bridge → Open the bridge*. It is closed whenever the app starts.
+2. Send a message in a chat with a cloud environment (or a project open here), in the app or the web
+   app. The model gets `bridge_ssh` (a command on a host, with text as its input if need be) and
+   `bridge_hosts` (the aliases of your ssh config and the machines of your tailnet).
+3. *Bridge log* shows every command, its input and what the host answers, live and by chat. *End*
+   stops one command, *End for this chat* also refuses further ones of that chat, *Close the bridge*
+   ends everything. While the bridge is open the bar above the chat says so.
+
+Commands run with the `ssh` on your PATH (on Windows the OpenSSH client of Windows, not the one in WSL)
+and your `~/.ssh/config`, without agent or port forwarding. Nothing can be typed: keys with a passphrase
+must be in your SSH agent, and a host you never connected to is refused until you accepted its key once.
+Ending closes the connection; what the command did, or a process that doesn't mind losing its
+connection, stays on the host. *Allow commands on this host in this chat* covers that host and user only.
+Where the organization lets commands run without asking, whoever uses your Agora account has the reach of
+your keys while the bridge is open.
+
+Without a window: `agora-agent serve --bridge` (with `--yes` if commands are to be confirmed).
 
 ## Sharing Ollama models
 
@@ -339,6 +367,8 @@ whose model follows a script in the prompt; the test's comment says what it need
 
 ## Not there yet
 
+- The SSH bridge runs commands; it doesn't copy files between a cloud environment and a host (only text, as a
+  command's input) and forwards no ports.
 - Plan mode and task lists, hooks, skills, notebooks
 
 - Packages for other systems, an app icon, signed programs

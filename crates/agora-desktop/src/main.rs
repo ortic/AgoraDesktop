@@ -7,6 +7,7 @@
 
 mod account;
 mod app;
+mod bridge_log;
 mod chat;
 mod icons;
 mod markdown;

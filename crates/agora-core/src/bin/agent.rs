@@ -39,6 +39,7 @@ Options:
   --browser              let the answer use the browser
   --connectors           let the answer use every local connector
   --model <name>         model to ask (default: the server's default)
+  --bridge               serve: open the SSH bridge (chats run commands on hosts this computer reaches)
   --yes                  approve what would be asked for (default: decline)
   --attach <file>        send an image or a PDF with the prompt (repeatable)
   --project <name>       put the chat in this project on the server (its instructions and files apply)
@@ -83,6 +84,7 @@ struct Options {
     workspace: Option<PathBuf>,
     browser: bool,
     connectors: bool,
+    bridge: bool,
     model: Option<String>,
     yes: bool,
     attach: Vec<PathBuf>,
@@ -99,6 +101,7 @@ fn options(args: &[String]) -> Result<Options, String> {
             "--model" => o.model = Some(it.next().ok_or("--model needs a name")?.clone()),
             "--browser" => o.browser = true,
             "--connectors" => o.connectors = true,
+            "--bridge" => o.bridge = true,
             "--yes" => o.yes = true,
             "--project" => o.project = Some(it.next().ok_or("--project needs a name")?.clone()),
             "--attach" => o.attach.push(PathBuf::from(it.next().ok_or("--attach needs a file")?)),
@@ -259,6 +262,7 @@ fn run(args: &[String]) -> Result<(), String> {
             let client = client(&paths, &cfg).ok_or("not signed in: agora-agent login <server-url>")?;
             let host = Arc::new(Host::new(paths.clone(), Arc::new(Flag(o.yes)), |e| match e {
                 HostEvent::Workspace(line) => eprintln!("[dev container] {line}"),
+                HostEvent::Bridge => {}
                 HostEvent::Connectors(states) => {
                     for s in states {
                         eprintln!(
@@ -310,6 +314,17 @@ fn run(args: &[String]) -> Result<(), String> {
             }
             if command == "serve" {
                 print_policy(&policy);
+                if o.bridge {
+                    if host.open_ssh() {
+                        bridge.announce_ssh();
+                        eprintln!(
+                            "[ssh bridge] open until this ends{}",
+                            if o.yes { ", without asking" } else { " (commands are declined without --yes, unless your organization lets them run)" }
+                        );
+                    } else {
+                        eprintln!("[ssh bridge] your organization doesn't grant it");
+                    }
+                }
                 if policy.share_models {
                     let shared = host.shared_models();
                     let names = shared.iter().map(|m| m.model.as_str()).collect::<Vec<_>>().join(", ");
@@ -339,6 +354,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     std::thread::sleep(Duration::from_millis(200));
                 }
                 eprintln!("Stopping the local servers…");
+                host.shutdown();
                 drop(bridge);
                 host.servers().stop_everything();
                 host.ollama().stop();
@@ -589,6 +605,14 @@ fn print_policy(p: &Policy) {
             if b.allowed_domains.is_empty() { "any site not blocked".to_string() } else { format!("only {}", b.allowed_domains.join(", ")) }
         ),
         None => println!("browser: no"),
+    }
+    match &p.bridge {
+        Some(b) => println!(
+            "ssh bridge: yes ({}, {})",
+            if b.hosts.is_empty() { "any host".to_string() } else { format!("only {}", b.hosts.join(", ")) },
+            if b.approval == "auto" { "runs without asking" } else { "asks before commands" }
+        ),
+        None => println!("ssh bridge: no"),
     }
     println!("sharing Ollama models: {}", if p.share_models { "yes" } else { "no" });
     if p.connectors.is_empty() {

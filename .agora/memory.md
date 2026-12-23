@@ -45,3 +45,7 @@
 - App icon (2026-12-13, b2be955): `crates/agora-desktop/assets/icon.{svg,png,ico}` = the web app's favicon. Window icon
   via `with_icon` in main.rs; `build.rs` embeds the .ico + version info on Windows (winresource; cross builds use
   mingw windres — `wrestool -l` on the .exe shows it). Installer: `SetupIconFile`. Change all three from the SVG.
+- SSH bridge (2026-12-23): `crates/agora-core/src/ssh_bridge.rs` (log, exec), `Host::run_bridge`, window in `bridge_log.rs`; policy
+  `bridge`, message `{"type":"bridge","open":…}`. Server side merged into Agora's master 2026-12-23 (28ddfcb,
+  migration 0024): deploy it before the app has any use for it. User's choice: SSH is the main focus; must be visible and endable in the app.
+  Its E2E test needs `sshd -f` with an ABSOLUTE config path (it re-execs from `/`).

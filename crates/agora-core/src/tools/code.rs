@@ -1028,7 +1028,7 @@ pub fn middle_out(s: &str, max: usize) -> String {
 }
 
 /// The length of the longest prefix that is whole UTF-8 characters.
-fn valid_prefix(bytes: &[u8]) -> usize {
+pub(crate) fn valid_prefix(bytes: &[u8]) -> usize {
     match std::str::from_utf8(bytes) {
         Ok(_) => bytes.len(),
         Err(e) if bytes.len() - e.valid_up_to() < 4 && e.error_len().is_none() => e.valid_up_to(),

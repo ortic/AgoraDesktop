@@ -316,6 +316,8 @@ pub struct State {
     /// a chat being renamed: id and title
     pub rename: Option<(String, String)>,
     pub pictures: HashMap<String, Picture>,
+    /// the window that shows what went through the SSH bridge
+    pub bridge_log_open: bool,
     /// the account window (usage, projects, cloud environments, devices, tokens, services)
     pub account: Option<account::Account>,
 }
@@ -1436,6 +1438,18 @@ impl App {
         self.spawn(move || Event::Container(host.stop_workspace(remove).map(|_| if remove { "removed" } else { "stopped" })));
     }
 
+    /// Opens or closes the SSH bridge, and tells the server.
+    pub fn set_ssh_bridge(&mut self, open: bool) {
+        if open {
+            self.host.open_ssh();
+        } else {
+            self.host.close_ssh();
+        }
+        if let Some(b) = &self.bridge {
+            b.announce_ssh();
+        }
+    }
+
     pub fn restart_connector(&mut self, id: &str) {
         let (host, id) = (self.host.clone(), id.to_string());
         // the bridge is told the tools again once the server restarted
@@ -1846,6 +1860,8 @@ impl App {
                     }
                 }
             }
+            // the window reads the bridge's log as it draws; the event only has it drawn again
+            Event::Host(HostEvent::Bridge) => {}
             Event::Approval(request, reply) => {
                 self.s.approvals.push_back((request, reply));
                 self.ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
@@ -2168,6 +2184,8 @@ pub fn tool_summary(tool: &str, input: &Value) -> String {
         "browser_click" => format!("Click element {}", input["ref"]),
         "browser_type" => format!("Type “{}” into field {}", text("text"), input["ref"]),
         "browser_back" => "Go back".into(),
+        "bridge_ssh" => format!("{}: {}", text("host"), text("command")),
+        "bridge_hosts" => "List the SSH hosts of the computer".into(),
         other => {
             let args = input.as_object().filter(|o| !o.is_empty()).map(|_| input.to_string()).unwrap_or_default();
             format!("{other} {args}")
@@ -2211,6 +2229,7 @@ impl eframe::App for App {
         egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::surface(&visuals))).show(ui, |ui| self.chat_ui(ui));
         self.dialogs_ui(ui);
         let ctx = ui.ctx().clone();
+        self.bridge_window(&ctx);
         self.account_window(&ctx);
     }
 }

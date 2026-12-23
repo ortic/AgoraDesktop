@@ -257,30 +257,94 @@ impl App {
             if !self.s.policy.connectors.is_empty() {
                 can.push("use your local connectors");
             }
+            self.project_choice_ui(ui);
             ui.weak(if can.is_empty() { "Ask anything.".to_string() } else { format!("Ask anything. On this computer the model can {}.", list(&can)) });
-            self.recent_projects_ui(ui);
         });
+    }
+
+    /// Which project a new chat is started in, in the middle of the page as in the web app: a large
+    /// button with all of them, the latest ones as buttons, and what a project is for.
+    fn project_choice_ui(&mut self, ui: &mut Ui) {
+        if !self.s.projects_known || self.s.projects.is_empty() || self.s.chat.id.is_some() {
+            return;
+        }
+        ui.add_space(10.0);
+        let current = self.s.chat.project_id.as_ref().and_then(|id| self.s.projects.iter().find(|p| &p.id == id)).map(|p| p.name.clone());
+        let color = if current.is_some() { ui.visuals().strong_text_color() } else { ui.visuals().text_color() };
+        let text = match &current {
+            Some(name) => format!("Project: {name}"),
+            None => "No project: choose one".to_string(),
+        };
+        let mut button = egui::Button::new((Icon::Folder.image(ui), RichText::new(text).size(15.5).color(color), Icon::ChevronDown.mono(color)))
+            .truncate()
+            .corner_radius(10.0)
+            .min_size(egui::vec2(260.0, 40.0));
+        button = if current.is_some() {
+            button.fill(theme::ACCENT.gamma_multiply(0.16)).stroke(egui::Stroke::new(1.5, theme::ACCENT))
+        } else {
+            button.stroke(egui::Stroke::new(1.0, ui.visuals().weak_text_color()))
+        };
+        // (a long name is cut off, not the page filled)
+        let width = ui.available_width().min(460.0);
+        let button = ui.allocate_ui(egui::vec2(width, 40.0), |ui| ui.vertical_centered(|ui| ui.add(button)).inner).inner;
+        let button = button.on_hover_text("The project of this chat: its instructions and files go with every answer");
+        if button.clicked() {
+            self.load_projects();
+        }
+        let mut chosen = None;
+        egui::Popup::menu(&button).align(egui::RectAlign::BOTTOM).width(340.0).show(|ui| {
+            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                if ui.selectable_label(self.s.chat.project_id.is_none(), "No project").clicked() {
+                    chosen = Some(None);
+                }
+                for p in &self.s.projects {
+                    let on = self.s.chat.project_id.as_deref() == Some(p.id.as_str());
+                    let shared = if p.mine { String::new() } else { format!("shared by {}", p.owner) };
+                    let row = ui.add(egui::Button::selectable(on, &p.name).truncate().right_text(RichText::new(shared).small().weak()));
+                    let row = if p.description.is_empty() { row } else { row.on_hover_text(&p.description) };
+                    if row.clicked() {
+                        chosen = Some(Some(p.id.clone()));
+                    }
+                }
+            });
+            ui.separator();
+            if ui.selectable_label(false, "New project…").clicked() {
+                self.s.new_project = Some(Default::default());
+            }
+        });
+        if let Some(p) = chosen {
+            self.set_chat_project(p);
+        }
+        self.recent_projects_ui(ui);
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(if current.is_some() {
+                "Its instructions and files go with every answer."
+            } else {
+                "A project gives the chat its instructions, files and repository."
+            })
+            .small()
+            .weak(),
+        );
+        ui.add_space(14.0);
     }
 
     /// The projects the person chatted in last, as buttons: one click starts the new chat in one
     /// (the chosen one again: without a project).
     fn recent_projects_ui(&mut self, ui: &mut Ui) {
-        if !self.s.projects_known || self.s.chat.id.is_some() {
-            return;
-        }
         let recent = recent_projects(&self.s.projects);
         if recent.is_empty() {
             return;
         }
-        ui.add_space(12.0);
+        ui.add_space(4.0);
         let mut chosen = None;
+        let label = |p: &ProjectSummary| RichText::new(&p.name).size(13.0);
         // centred: the row is measured in a first pass, then drawn with the space before it
         let gap = ui.spacing().item_spacing.x;
         let width: f32 = recent
             .iter()
             .map(|p| {
-                let text =
-                    egui::WidgetText::from(RichText::new(&p.name).small()).into_galley(ui, Some(egui::TextWrapMode::Truncate), 180.0, egui::TextStyle::Button);
+                let text = egui::WidgetText::from(label(p)).into_galley(ui, Some(egui::TextWrapMode::Truncate), 180.0, egui::TextStyle::Button);
                 text.size().x + 2.0 * ui.spacing().button_padding.x
             })
             .sum::<f32>()
@@ -290,8 +354,9 @@ impl App {
             for p in &recent {
                 let on = self.s.chat.project_id.as_deref() == Some(p.id.as_str());
                 let hint = if on { "Start the chat without a project".to_string() } else { format!("Start the chat in {}", p.name) };
-                let b = ui.add(egui::Button::new(RichText::new(&p.name).small()).selected(on).truncate().corner_radius(10.0)).on_hover_text(hint);
-                if b.clicked() {
+                let line = if on { theme::ACCENT } else { ui.visuals().window_stroke.color };
+                let b = egui::Button::new(label(p)).selected(on).truncate().corner_radius(13.0).stroke(egui::Stroke::new(1.0, line));
+                if ui.add(b).on_hover_text(hint).clicked() {
                     chosen = Some(if on { None } else { Some(p.id.clone()) });
                 }
             }

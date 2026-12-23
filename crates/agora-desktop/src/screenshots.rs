@@ -198,6 +198,32 @@ fn chat_with_tools() {
     }
 }
 
+/// All chats grouped by project: folding a group, and a new chat from a project's heading.
+#[test]
+fn chats_by_project() {
+    use egui_kittest::kittest::Queryable;
+    let _lock = render_lock();
+    let mut s = signed_in();
+    s.project.clear();
+    s.chat_group = "project".into();
+    for (i, (id, name)) in [(0, ("p1", "Shop API")), (2, ("p2", "Staff handbook"))] {
+        s.chats[i].project_id = Some(id.into());
+        s.chats[i].project = Some(name.into());
+    }
+    s.chats[2].unread = true;
+    let mut h = harness(s, false);
+    save(&mut h, "chats-by-project");
+    h.get_by_label("⏷ Staff handbook").click();
+    h.run_steps(4);
+    assert_eq!(h.state().s.chat_folded, ["project:p2"]);
+    assert!(h.query_by_label_contains("Compare the two vendor offers").is_none());
+    save(&mut h, "chats-by-project-folded");
+    h.get_by_label("New chat in Shop API").click();
+    h.run_steps(4);
+    assert_eq!(h.state().s.chat.project_id.as_deref(), Some("p1"));
+    assert!(h.state().s.project.is_empty(), "the list goes on showing all chats");
+}
+
 #[test]
 fn slash_commands_and_attachments() {
     let _lock = render_lock();
@@ -322,9 +348,24 @@ fn new_project() {
 
 #[test]
 fn new_chat_and_restricted_account() {
+    use egui_kittest::kittest::Queryable;
     let _lock = render_lock();
-    let mut h = harness(signed_in(), true);
+    let mut s = signed_in();
+    s.chat.project_id = Some("p1".into());
+    let mut h = harness(s, true);
     save(&mut h, "new-chat");
+    // the project is chosen in the middle of the page
+    let mut s = signed_in();
+    s.project.clear();
+    let mut h = harness(s, false);
+    save(&mut h, "new-chat-no-project");
+    h.get_by_label("No project: choose one").click();
+    save(&mut h, "new-chat-choose-project");
+    h.get_by_label_contains("shared by").click();
+    h.run_steps(4);
+    assert_eq!(h.state().s.chat.project_id.as_deref(), Some("p2"));
+    save(&mut h, "new-chat-project");
+    h.get_by_label("Project: Staff handbook");
     // an account that was granted the app, but neither code nor the browser
     let mut s = signed_in();
     s.policy = Policy { desktop: true, ..Default::default() };

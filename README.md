@@ -40,6 +40,7 @@ For longer work on code:
   (instructions and files the model gets with every message), and "New project…" in it makes
   one: name, instructions, files. Sharing and later changes happen in the web app. Its chats are shown, new
   chats go into it, and the folder open with it is opened again when you choose it.
+  A new chat also shows its project in the middle of the page, to choose another one there.
   `agora-agent ask --project <name>` does the same from a terminal.
 - **Images and PDFs.** Attach them to a message (the Attach button, or drop them on the window);
   the model can also read image and PDF files of the project. Needs a model that reads images.
@@ -60,7 +61,9 @@ For longer work on code:
   messages are shown. Messages typed while an answer is written are queued and sent when it
   ends. `/continue 5h`, `/schedule daily 08:00 …`, `/retry`, `/stop`, `/rename`, `/web`,
   `/effort`, `/project`, `/pin`, `/export`. The chat list marks unread chats, answers being
-  written and chats waiting for you, and filters by them; the window asks for attention when
+  written and chats waiting for you, and filters by them (≡); the same menu groups it by day or
+  by project, in groups that fold, with a + on a project's heading for a new chat in it. The
+  window asks for attention when
   an answer ends in the background or a chat waits.
 - **Your account** (the person button below the chats): the month's usage against the budget,
   projects (instructions, files, delete), cloud environments (start, stop, restart, keep

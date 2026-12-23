@@ -6,8 +6,49 @@ use egui::{Align, Layout, RichText, Ui};
 
 use crate::app::{App, Connection, Container};
 use crate::chat::diff_block;
+use crate::chat_list::{self, Group};
 use crate::icons::{Icon, IconSize, icon_button, icon_text_button};
 use crate::theme;
+
+/// The mark of chats that want attention: one waits for the person, is being answered, or has a new answer.
+fn attention(ui: &Ui, waits: bool, answering: bool, unread: bool) -> RichText {
+    if waits {
+        RichText::new("●").color(theme::WARN)
+    } else if answering {
+        RichText::new("…").color(theme::SUCCESS)
+    } else if unread {
+        RichText::new("●").color(ui.visuals().hyperlink_color)
+    } else {
+        RichText::new("")
+    }
+}
+
+/// A group's heading: whether it was clicked (to fold it), and whether its + was.
+fn group_heading(ui: &mut Ui, group: &Group<'_>, folded: bool, waiting: &std::collections::HashSet<String>) -> (bool, bool) {
+    let (mut toggle, mut add) = (false, false);
+    ui.add_space(4.0);
+    ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 22.0), Layout::right_to_left(Align::Center), |ui| {
+        ui.label(RichText::new(group.chats.len().to_string()).small().weak());
+        if group.project.is_some() {
+            let hint = format!("New chat in {}", group.label);
+            let plus = icon_button(ui, Icon::Plus, &hint);
+            plus.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &hint));
+            add = plus.clicked();
+        }
+        // folded: whether a chat in it wants attention
+        let any = |f: &dyn Fn(&agora_core::api::ChatSummary) -> bool| folded && group.chats.iter().any(|c| f(c));
+        let (waits, answering, unread) = (any(&|c| waiting.contains(&c.id)), any(&|c| c.answering), any(&|c| c.unread));
+        if waits || answering || unread {
+            ui.label(attention(ui, waits, answering, unread));
+        }
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            let text = RichText::new(format!("{} {}", if folded { "⏵" } else { "⏷" }, group.label)).small().weak();
+            let heading = ui.add(egui::Button::new(text).frame(false).truncate());
+            toggle = heading.on_hover_text(if folded { "Unfold" } else { "Fold" }).clicked();
+        });
+    });
+    (toggle, add)
+}
 
 impl App {
     // ---- signing in ----
@@ -117,6 +158,7 @@ impl App {
             ui.add_space(4.0);
         }
         let mut search_changed = false;
+        let mut grouping_changed = false;
         ui.horizontal(|ui| {
             let filters = [
                 ("", "All"),
@@ -130,16 +172,37 @@ impl App {
             let search = ui.add(egui::TextEdit::singleline(&mut self.s.search).hint_text("Search chats").desired_width(ui.available_width() - 34.0));
             search_changed = search.changed();
             ui.menu_button(if self.s.chat_filter.is_empty() { "≡" } else { "≡•" }, |ui| {
+                ui.label(RichText::new("Show").small().weak());
                 for (k, l) in filters {
                     if ui.selectable_label(self.s.chat_filter == k, l).clicked() {
                         self.s.chat_filter = k.to_string();
                         ui.close();
                     }
                 }
+                ui.separator();
+                ui.label(RichText::new("Group by").small().weak());
+                for (k, l) in chat_list::GROUPINGS {
+                    if ui.selectable_label(self.s.chat_group == k, l).clicked() {
+                        self.s.chat_group = k.to_string();
+                        grouping_changed = true;
+                        ui.close();
+                    }
+                }
+                if !self.s.chat_folded.is_empty() {
+                    ui.separator();
+                    if ui.button("Unfold all groups").clicked() {
+                        self.s.chat_folded.clear();
+                        grouping_changed = true;
+                        ui.close();
+                    }
+                }
             })
             .response
-            .on_hover_text(format!("Show: {shown}"));
+            .on_hover_text(format!("Filter and group the chats (shown: {shown})"));
         });
+        if grouping_changed {
+            self.save_config();
+        }
         if search_changed {
             self.load_chats();
         }
@@ -160,10 +223,12 @@ impl App {
                 let mut delete = None;
                 let mut pin = None;
                 let mut rename = None;
+                let mut fold = None;
+                let mut new_in = None;
                 let current = self.s.chat.id.clone();
                 let all = self.s.project.is_empty();
                 let filter = self.s.chat_filter.clone();
-                let mut chats: Vec<&agora_core::api::ChatSummary> = self
+                let chats: Vec<&agora_core::api::ChatSummary> = self
                     .s
                     .chats
                     .iter()
@@ -176,57 +241,80 @@ impl App {
                         _ => true,
                     })
                     .collect();
-                // pinned ones first, as in the web app
-                chats.sort_by_key(|c| !c.pinned);
                 if chats.is_empty() && !self.s.chats.is_empty() {
                     ui.weak("No chats match the filter.");
                 }
-                for c in chats {
-                    let selected = current.as_deref() == Some(c.id.as_str());
-                    let title = if c.pinned { format!("★ {}", c.title) } else { c.title.clone() };
-                    let waits = self.s.waiting.contains(&c.id);
-                    let mark = if waits {
-                        RichText::new("●").color(theme::WARN)
-                    } else if c.answering {
-                        RichText::new("…").color(theme::SUCCESS)
-                    } else if c.unread && !selected {
-                        RichText::new("●").color(ui.visuals().hyperlink_color)
-                    } else if c.schedule.as_ref().is_some_and(|s| s.is_object()) {
-                        RichText::new("⏰").weak()
-                    } else {
-                        RichText::new("")
-                    };
-                    let text = if c.unread && !selected { RichText::new(title).strong() } else { RichText::new(title) };
-                    let row = ui.add_sized([ui.available_width(), 26.0], egui::Button::selectable(selected, text).truncate().right_text(mark));
-                    let row = if waits {
-                        row.on_hover_text("Waits for you to allow a tool call")
-                    } else if c.answering {
-                        row.on_hover_text("An answer is being written")
-                    } else {
-                        row
-                    };
-                    // among all chats, which project one belongs to
-                    let row = match c.project.as_deref().filter(|_| all) {
-                        Some(p) => row.on_hover_text(format!("In the project {p}")),
-                        None => row,
-                    };
-                    if row.clicked() {
-                        open = Some(c.id.clone());
+                // the chats of one project: only the days tell them apart
+                let by = if !all && self.s.chat_group == "project" { "" } else { self.s.chat_group.as_str() };
+                let searching = !self.s.search.trim().is_empty();
+                for group in chat_list::group(&chats, by, chrono::Local::now().date_naive()) {
+                    if !group.label.is_empty() {
+                        // (a search shows all it finds)
+                        let folded = !searching && self.s.chat_folded.contains(&group.key);
+                        let (toggle, add) = group_heading(ui, &group, folded, &self.s.waiting);
+                        if toggle && !searching {
+                            fold = Some(group.key.clone());
+                        }
+                        if add {
+                            new_in = group.project.clone();
+                        }
+                        if folded {
+                            continue;
+                        }
                     }
-                    row.context_menu(|ui| {
-                        if ui.button("Rename…").clicked() {
-                            rename = Some((c.id.clone(), c.title.clone()));
-                            ui.close();
+                    for c in group.chats {
+                        let selected = current.as_deref() == Some(c.id.as_str());
+                        let title = if c.pinned { format!("★ {}", c.title) } else { c.title.clone() };
+                        let waits = self.s.waiting.contains(&c.id);
+                        let mark = if waits || c.answering || (c.unread && !selected) {
+                            attention(ui, waits, c.answering, c.unread)
+                        } else if c.schedule.as_ref().is_some_and(|s| s.is_object()) {
+                            RichText::new("⏰").weak()
+                        } else {
+                            RichText::new("")
+                        };
+                        let text = if c.unread && !selected { RichText::new(title).strong() } else { RichText::new(title) };
+                        let row = ui.add_sized([ui.available_width(), 26.0], egui::Button::selectable(selected, text).truncate().right_text(mark));
+                        let row = if waits {
+                            row.on_hover_text("Waits for you to allow a tool call")
+                        } else if c.answering {
+                            row.on_hover_text("An answer is being written")
+                        } else {
+                            row
+                        };
+                        // among the chats of all projects, which project one belongs to
+                        let row = match c.project.as_deref().filter(|_| all && by != "project") {
+                            Some(p) => row.on_hover_text(format!("In the project {p}")),
+                            None => row,
+                        };
+                        if row.clicked() {
+                            open = Some(c.id.clone());
                         }
-                        if ui.button(if c.pinned { "Unpin" } else { "Pin" }).clicked() {
-                            pin = Some(c.id.clone());
-                            ui.close();
-                        }
-                        if ui.button("Delete").clicked() {
-                            delete = Some((c.id.clone(), c.title.clone()));
-                            ui.close();
-                        }
-                    });
+                        row.context_menu(|ui| {
+                            if ui.button("Rename…").clicked() {
+                                rename = Some((c.id.clone(), c.title.clone()));
+                                ui.close();
+                            }
+                            if ui.button(if c.pinned { "Unpin" } else { "Pin" }).clicked() {
+                                pin = Some(c.id.clone());
+                                ui.close();
+                            }
+                            if ui.button("Delete").clicked() {
+                                delete = Some((c.id.clone(), c.title.clone()));
+                                ui.close();
+                            }
+                        });
+                    }
+                }
+                if let Some(key) = fold {
+                    match self.s.chat_folded.iter().position(|k| *k == key) {
+                        Some(i) => drop(self.s.chat_folded.remove(i)),
+                        None => self.s.chat_folded.push(key),
+                    }
+                    self.save_config();
+                }
+                if let Some(project) = new_in {
+                    self.new_chat_in(&project);
                 }
                 if let Some(id) = open {
                     self.open_chat(&id);

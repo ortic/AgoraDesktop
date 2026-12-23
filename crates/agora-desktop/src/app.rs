@@ -285,6 +285,9 @@ pub struct State {
     pub md: markdown::Cache,
     /// which chats the list shows: "", "unread", "pinned", "scheduled", "waiting"
     pub chat_filter: String,
+    /// how the list is grouped (see `chat_list::GROUPINGS`), and the groups folded away
+    pub chat_group: String,
+    pub chat_folded: Vec<String>,
     /// chats with a tool call waiting for the person
     pub waiting: HashSet<String>,
     /// messages typed while an answer is written: sent together when it ends. Kept by the server
@@ -430,6 +433,10 @@ impl App {
             server: cfg.server.clone(),
             model: cfg.model.clone(),
             project: cfg.project.clone(),
+            // the first chat belongs to it as well
+            chat: OpenChat { project_id: Some(cfg.project.clone()).filter(|p| !p.is_empty()), ..Default::default() },
+            chat_group: cfg.chat_group.clone(),
+            chat_folded: cfg.chat_folded.clone(),
             workspace_path: cfg.workspace.clone(),
             recent_workspaces: cfg.recent_workspaces.clone(),
             theme: cfg.theme.clone(),
@@ -474,7 +481,9 @@ impl App {
         });
     }
 
-    fn save_config(&mut self) {
+    pub(crate) fn save_config(&mut self) {
+        self.cfg.chat_group = self.s.chat_group.clone();
+        self.cfg.chat_folded = self.s.chat_folded.clone();
         self.cfg.model = self.s.model.clone();
         self.cfg.theme = self.s.theme.clone();
         self.cfg.browser_path = self.s.browser_path.clone();
@@ -611,6 +620,8 @@ impl App {
             browser_headless,
             recent_workspaces: recent,
             workspace_path: self.cfg.workspace.clone(),
+            chat_group: self.cfg.chat_group.clone(),
+            chat_folded: self.cfg.chat_folded.clone(),
             use_code: true,
             use_browser: true,
             side_open: true,
@@ -725,7 +736,10 @@ impl App {
         if self.client.is_none() {
             return;
         }
+        // what is typed for a chat not started yet stays
+        let draft = if self.s.chat.id.is_none() { std::mem::take(&mut self.s.input) } else { String::new() };
         self.new_chat();
+        self.s.input = draft;
         self.load_chats();
         match self.cfg.project_folders.get(id).cloned() {
             Some(folder) if folder != self.s.workspace_path && Path::new(&folder).is_dir() => self.open_workspace(&folder),
@@ -749,6 +763,19 @@ impl App {
         self.s.held_why = None;
         self.s.server_queue = false;
         self.s.focus_input = true;
+    }
+
+    /// A new chat in a project while the list goes on showing all chats. The folder that goes with
+    /// the project on this computer is opened, as when the project is chosen.
+    pub fn new_chat_in(&mut self, project: &str) {
+        self.new_chat();
+        self.s.chat.project_id = Some(project.to_string());
+        if let Some(folder) = self.cfg.project_folders.get(project).cloned()
+            && folder != self.s.workspace_path
+            && Path::new(&folder).is_dir()
+        {
+            self.open_workspace(&folder);
+        }
     }
 
     pub fn open_chat(&mut self, id: &str) {

@@ -9,6 +9,7 @@ mod account;
 mod app;
 mod bridge_log;
 mod chat;
+mod chat_list;
 mod icons;
 mod markdown;
 mod panels;

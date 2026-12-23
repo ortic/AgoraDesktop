@@ -67,6 +67,10 @@ pub struct Config {
     pub wsl_connectors: bool,
     /// The project (on the server) whose chats are shown and new chats belong to; empty: all chats.
     pub project: String,
+    /// How the chat list is grouped: empty (by day), `project` or `none`.
+    pub chat_group: String,
+    /// The groups of the chat list folded away.
+    pub chat_folded: Vec<String>,
     /// The folder on this computer that goes with a project: project id → path.
     pub project_folders: std::collections::BTreeMap<String, String>,
     /// Where Ollama listens (empty: `http://127.0.0.1:11434`).

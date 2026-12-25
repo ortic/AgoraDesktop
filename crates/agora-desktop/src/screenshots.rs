@@ -198,6 +198,60 @@ fn chat_with_tools() {
     }
 }
 
+/// A chat with sub-agents: their chats set in under it in the list and their cards in the answer;
+/// then an agent's own chat, whose answer waits for a free place on the server.
+#[test]
+fn sub_agents() {
+    use egui_kittest::kittest::Queryable;
+    let _lock = render_lock();
+    let with_agents = || {
+        let mut s = signed_in();
+        let agent = |id: &str, title: &str, answering: bool| ChatSummary {
+            id: id.into(),
+            title: title.into(),
+            parent_id: Some("c0".into()),
+            answering,
+            ..Default::default()
+        };
+        s.chats.extend([agent("g1", "Review the fix", false), agent("g2", "Port the other tests", true)]);
+        s
+    };
+    let mut s = with_agents();
+    s.chat = conversation();
+    let card = |id: &str, chat: &str, kind: Option<&str>, description: &str, status: &str, output: &str| {
+        json!({ "type": "agent", "id": id, "chat": chat, "agentType": kind, "background": status == "background", "description": description,
+                "prompt": "…", "status": status, "steps": 4, "output": output })
+    };
+    s.chat.messages[1].parts.insert(0, card("s1", "g1", Some("reviewer"), "Review the fix", "done", "The change is right."));
+    s.chat.messages[1].parts.insert(1, card("s2", "g2", None, "Port the other tests", "background", ""));
+    let mut h = harness(s, false);
+    save(&mut h, "sub-agents");
+    assert!(h.query_by_label_contains("runs in the background").is_some());
+
+    let mut s = with_agents();
+    let message = |id: &str, role: &str, content: &str, status: &str| Message {
+        id: id.into(),
+        role: role.into(),
+        content: content.into(),
+        status: status.into(),
+        ..Default::default()
+    };
+    s.chat = OpenChat {
+        id: Some("g2".into()),
+        title: "Port the other tests".into(),
+        messages: vec![message("u9", "user", "Port the tests in tests/session.rs to the fake clock.", "complete"), message("a9", "assistant", "", "streaming")],
+        streaming: Some("a9".into()),
+        queued: Some(2),
+        parent: Some(agora_core::api::ChatParent { id: "c0".into(), title: "Fix the flaky login test".into() }),
+        agent: json!({ "background": true, "reported": false, "worktree": ".worktrees/agent-1a2b3c4d", "branch": "agent/1a2b3c4d" }),
+        ..Default::default()
+    };
+    let mut h = harness(s, false);
+    save(&mut h, "sub-agent-chat");
+    assert!(h.query_by_label_contains("Sub-agent of").is_some());
+    assert!(h.query_by_label_contains("Waiting for a free place on the server (2 ahead)").is_some());
+}
+
 /// All chats grouped by project: folding a group, and a new chat from a project's heading.
 #[test]
 fn chats_by_project() {

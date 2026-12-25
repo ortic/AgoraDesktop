@@ -27,6 +27,8 @@ enum Act {
     /// a server-side tool call: allow or decline
     Decide(String, bool),
     Picture(String),
+    /// open another chat (a sub-agent's)
+    Open(String),
 }
 
 /// What drawing a message needs besides the message.
@@ -181,6 +183,30 @@ impl App {
             });
             return;
         }
+        // a sub-agent's chat says whose it is
+        if let Some(parent) = self.s.chat.parent.clone() {
+            let agent = self.s.chat.agent.clone();
+            let mut open = false;
+            theme::card(ui.visuals()).inner_margin(egui::Margin::symmetric(8, 5)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Sub-agent of").weak());
+                    let title = if parent.title.trim().is_empty() { "a chat" } else { parent.title.as_str() };
+                    open = ui.link(title).on_hover_text("Open the chat that started it").clicked();
+                    if let (Some(dir), Some(branch)) = (agent["worktree"].as_str(), agent["branch"].as_str()) {
+                        ui.label(RichText::new(format!("· worktree {dir} on branch {branch}")).weak());
+                    }
+                    if agent["background"] == true && agent["reported"] != true {
+                        ui.label(RichText::new("· reports back when it is done").weak());
+                    }
+                });
+            });
+            ui.add_space(8.0);
+            if open {
+                self.open_chat(&parent.id);
+                return;
+            }
+        }
         if self.s.chat.messages.is_empty() && self.s.chat.streaming.is_none() {
             self.welcome_ui(ui);
         }
@@ -200,7 +226,8 @@ impl App {
                 let live = streaming.as_deref() == Some(m.id.as_str());
                 let files = self.s.changed.iter().find(|c| c.message == m.id).map_or(0, |c| c.paths.len());
                 let may = streaming.is_none() && !self.s.undoing;
-                assistant_message(ui, &mut self.s.md, m, live, files, may, nav, last.as_deref() == Some(m.id.as_str()), &mut show);
+                let queued = self.s.chat.queued.filter(|_| live);
+                assistant_message(ui, &mut self.s.md, m, live, queued, files, may, nav, last.as_deref() == Some(m.id.as_str()), &mut show);
             }
             ui.add_space(14.0);
         }
@@ -218,6 +245,7 @@ impl App {
                 Act::Regenerate(id) => self.regenerate(&id),
                 Act::Decide(call, allow) => self.decide_server(&call, allow),
                 Act::Picture(id) => self.want_picture(&id),
+                Act::Open(id) => self.open_chat(&id),
             }
         }
         if send_edit {
@@ -796,6 +824,8 @@ fn assistant_message(
     md: &mut markdown::Cache,
     m: &Message,
     live: bool,
+    // the answer waits for a free place on the server: how many are ahead
+    queued: Option<u64>,
     files: usize,
     may_undo: bool,
     nav: Option<(usize, Vec<String>)>,
@@ -814,7 +844,11 @@ fn assistant_message(
         if m.content.is_empty() && m.parts.iter().all(|p| p["status"] != "running") {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.weak("Thinking…");
+                ui.weak(match queued {
+                    Some(0) => "Waiting for a free place on the server…".to_string(),
+                    Some(n) => format!("Waiting for a free place on the server ({n} ahead)…"),
+                    None => "Thinking…".to_string(),
+                });
             });
         } else {
             ui.spinner();
@@ -925,7 +959,11 @@ fn part_ui(ui: &mut Ui, id: egui::Id, part: &Value, live: bool, show: &mut Show)
         "agent" => {
             let status = text("status");
             let steps = part["steps"].as_u64().unwrap_or(0);
+            // one with a chat of its own can be opened there
+            let own_chat = text("chat");
+            let kind = if text("agentType").is_empty() { String::new() } else { format!(" ({})", text("agentType")) };
             let about = match status {
+                "background" => "runs in the background".to_string(),
                 "running" if live => format!("working… {steps} steps"),
                 "running" => "interrupted".to_string(),
                 "done" => format!("{steps} steps"),
@@ -934,7 +972,10 @@ fn part_ui(ui: &mut Ui, id: egui::Id, part: &Value, live: bool, show: &mut Show)
             };
             theme::card(ui.visuals()).inner_margin(egui::Margin::symmetric(8, 5)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                egui::CollapsingHeader::new(format!("Sub-agent: {} — {about}", text("description"))).id_salt(id).show(ui, |ui| {
+                egui::CollapsingHeader::new(format!("Sub-agent{kind}: {} — {about}", text("description"))).id_salt(id).show(ui, |ui| {
+                    if !own_chat.is_empty() && ui.link("Open its chat").on_hover_text("Read along, or write to the sub-agent").clicked() {
+                        show.acts.push(Act::Open(own_chat.to_string()));
+                    }
                     ui.label(RichText::new(clip(text("prompt"), 2000)).weak());
                     if !text("output").is_empty() {
                         output_block(ui, id.with("out"), text("output"), false);

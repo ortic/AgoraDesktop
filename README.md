@@ -107,6 +107,9 @@ single sign-on works), and the app receives a token for this device. Devices are
 
 ## What is enforced where
 
+  A sub-agent with a chat of its own sits under the chat that started it in the list; its card opens
+  that chat, where you can read along and write to it. An answer the server has wait for a free place
+  says so.
 - **The server** decides what a model is offered: only tools of features the person was granted,
   only for messages this app sent (the SSH bridge excepted), and it refuses blocked sites and hosts before a call leaves. It records
   every call.

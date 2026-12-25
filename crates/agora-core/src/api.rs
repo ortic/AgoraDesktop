@@ -89,6 +89,8 @@ pub struct ChatSummary {
     pub unread: bool,
     /// the server sends a prompt in it on a schedule
     pub schedule: Option<Value>,
+    /// a sub-agent's chat: the chat that started it
+    pub parent_id: Option<String>,
 }
 
 /// Chats that belong together on the server, with instructions and files the model gets.
@@ -117,6 +119,18 @@ pub struct Chat {
     pub system_prompt: Option<String>,
     pub project_id: Option<String>,
     pub pinned: bool,
+    /// a sub-agent's chat: the chat that started it
+    pub parent_chat_id: Option<String>,
+    /// … and what it is: `description`, `type`, `background`, `reported`, `worktree`, `branch` (null otherwise)
+    pub agent: Value,
+}
+
+/// The chat that started a sub-agent.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ChatParent {
+    pub id: String,
+    pub title: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
@@ -150,6 +164,8 @@ pub struct ChatDetail {
     pub live: Vec<String>,
     /// messages typed while an answer is written, kept by the server (`None`: a server without it)
     pub queue: Option<QueueInfo>,
+    /// for a sub-agent's chat: the chat that started it
+    pub parent: Option<ChatParent>,
 }
 
 /// A chat's queue on the server: it sends the messages together when the answer ends.
@@ -429,14 +445,15 @@ impl Client {
 
     // ---- chats ----
 
-    /// The person's chats; `project`: only those of that project.
+    /// The person's chats, those of their sub-agents included (`parent_id`; a server that knows
+    /// none ignores the parameter); `project`: only those of that project.
     pub fn chats(&self, search: &str, project: Option<&str>) -> ApiResult<Vec<ChatSummary>> {
         let q: String = url::form_urlencoded::byte_serialize(search.trim().as_bytes()).collect();
         let project: String = project
             .filter(|p| !p.is_empty())
             .map(|p| format!("&project={}", url::form_urlencoded::byte_serialize(p.as_bytes()).collect::<String>()))
             .unwrap_or_default();
-        self.get(&format!("/chats?limit=200&q={q}{project}"))
+        self.get(&format!("/chats?limit=200&agents=true&q={q}{project}"))
     }
 
     /// Makes a project of the person's own.
@@ -603,6 +620,24 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sub_agent_chats_are_read_and_older_servers_too() {
+        let list: Vec<ChatSummary> = serde_json::from_value(json!([{ "id": "a", "title": "A" }, { "id": "b", "title": "B", "parentId": "a" }])).unwrap();
+        assert_eq!((list[0].parent_id.as_deref(), list[1].parent_id.as_deref()), (None, Some("a")));
+        let detail: ChatDetail = serde_json::from_value(json!({
+            "chat": { "id": "b", "title": "B", "parentChatId": "a", "agent": { "background": true, "worktree": ".worktrees/agent-1", "branch": "agent/1" } },
+            "parent": { "id": "a", "title": "A" }, "messages": [], "live": []
+        }))
+        .unwrap();
+        assert_eq!(detail.parent, Some(ChatParent { id: "a".into(), title: "A".into() }));
+        assert_eq!(detail.chat.agent["branch"], "agent/1");
+        // a server without sub-agents' chats, and an ordinary chat (`agent: null`, `parent: null`)
+        let plain: ChatDetail = serde_json::from_value(json!({ "chat": { "id": "a", "title": "A" }, "messages": [] })).unwrap();
+        assert!(plain.parent.is_none() && plain.chat.agent.is_null() && plain.chat.parent_chat_id.is_none());
+        let nulls: ChatDetail = serde_json::from_value(json!({ "chat": { "id": "a", "agent": null, "parentChatId": null }, "parent": null })).unwrap();
+        assert!(nulls.parent.is_none() && nulls.chat.agent.is_null());
+    }
 
     #[test]
     fn websocket_address() {

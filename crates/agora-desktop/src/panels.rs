@@ -228,19 +228,15 @@ impl App {
                 let current = self.s.chat.id.clone();
                 let all = self.s.project.is_empty();
                 let filter = self.s.chat_filter.clone();
-                let chats: Vec<&agora_core::api::ChatSummary> = self
-                    .s
-                    .chats
-                    .iter()
-                    .filter(|c| match filter.as_str() {
-                        "unread" => c.unread || c.answering || self.s.waiting.contains(&c.id),
-                        "pinned" => c.pinned,
-                        "scheduled" => c.schedule.as_ref().is_some_and(|s| s.is_object()),
-                        "waiting" => self.s.waiting.contains(&c.id),
-                        "answering" => c.answering,
-                        _ => true,
-                    })
-                    .collect();
+                // (the chats of sub-agents sit under the chat that started them)
+                let chats: Vec<&agora_core::api::ChatSummary> = chat_list::top_level(&self.s.chats, |c| match filter.as_str() {
+                    "unread" => c.unread || c.answering || self.s.waiting.contains(&c.id),
+                    "pinned" => c.pinned,
+                    "scheduled" => c.schedule.as_ref().is_some_and(|s| s.is_object()),
+                    "waiting" => self.s.waiting.contains(&c.id),
+                    "answering" => c.answering,
+                    _ => true,
+                });
                 if chats.is_empty() && !self.s.chats.is_empty() {
                     ui.weak("No chats match the filter.");
                 }
@@ -262,48 +258,64 @@ impl App {
                             continue;
                         }
                     }
-                    for c in group.chats {
-                        let selected = current.as_deref() == Some(c.id.as_str());
-                        let title = if c.pinned { format!("★ {}", c.title) } else { c.title.clone() };
-                        let waits = self.s.waiting.contains(&c.id);
-                        let mark = if waits || c.answering || (c.unread && !selected) {
-                            attention(ui, waits, c.answering, c.unread)
-                        } else if c.schedule.as_ref().is_some_and(|s| s.is_object()) {
-                            RichText::new("⏰").weak()
-                        } else {
-                            RichText::new("")
-                        };
-                        let text = if c.unread && !selected { RichText::new(title).strong() } else { RichText::new(title) };
-                        let row = ui.add_sized([ui.available_width(), 26.0], egui::Button::selectable(selected, text).truncate().right_text(mark));
-                        let row = if waits {
-                            row.on_hover_text("Waits for you to allow a tool call")
-                        } else if c.answering {
-                            row.on_hover_text("An answer is being written")
-                        } else {
-                            row
-                        };
-                        // among the chats of all projects, which project one belongs to
-                        let row = match c.project.as_deref().filter(|_| all && by != "project") {
-                            Some(p) => row.on_hover_text(format!("In the project {p}")),
-                            None => row,
-                        };
-                        if row.clicked() {
-                            open = Some(c.id.clone());
+                    for top in group.chats {
+                        let agents =
+                            chat_list::agents_of(&self.s.chats, &top.id, current.as_deref(), |k| k.answering || k.unread || self.s.waiting.contains(&k.id));
+                        for (c, sub) in std::iter::once((top, false)).chain(agents.into_iter().map(|k| (k, true))) {
+                            let selected = current.as_deref() == Some(c.id.as_str());
+                            let title = if c.pinned && !sub { format!("★ {}", c.title) } else { c.title.clone() };
+                            let waits = self.s.waiting.contains(&c.id);
+                            let mark = if waits || c.answering || (c.unread && !selected) {
+                                attention(ui, waits, c.answering, c.unread)
+                            } else if c.schedule.as_ref().is_some_and(|s| s.is_object()) {
+                                RichText::new("⏰").weak()
+                            } else {
+                                RichText::new("")
+                            };
+                            let text = if c.unread && !selected { RichText::new(title).strong() } else { RichText::new(title) };
+                            let button = egui::Button::selectable(selected, text).truncate().right_text(mark);
+                            let row = if sub {
+                                // a sub-agent's chat, set in under the chat that started it
+                                ui.horizontal(|ui| {
+                                    ui.add_space(14.0);
+                                    ui.add_sized([ui.available_width(), 24.0], button)
+                                })
+                                .inner
+                            } else {
+                                ui.add_sized([ui.available_width(), 26.0], button)
+                            };
+                            let row = if waits {
+                                row.on_hover_text("Waits for you to allow a tool call")
+                            } else if c.answering {
+                                row.on_hover_text("An answer is being written")
+                            } else if sub {
+                                row.on_hover_text("A sub-agent of the chat above")
+                            } else {
+                                row
+                            };
+                            // among the chats of all projects, which project one belongs to
+                            let row = match c.project.as_deref().filter(|_| all && by != "project" && !sub) {
+                                Some(p) => row.on_hover_text(format!("In the project {p}")),
+                                None => row,
+                            };
+                            if row.clicked() {
+                                open = Some(c.id.clone());
+                            }
+                            row.context_menu(|ui| {
+                                if ui.button("Rename…").clicked() {
+                                    rename = Some((c.id.clone(), c.title.clone()));
+                                    ui.close();
+                                }
+                                if !sub && ui.button(if c.pinned { "Unpin" } else { "Pin" }).clicked() {
+                                    pin = Some(c.id.clone());
+                                    ui.close();
+                                }
+                                if ui.button("Delete").clicked() {
+                                    delete = Some((c.id.clone(), c.title.clone()));
+                                    ui.close();
+                                }
+                            });
                         }
-                        row.context_menu(|ui| {
-                            if ui.button("Rename…").clicked() {
-                                rename = Some((c.id.clone(), c.title.clone()));
-                                ui.close();
-                            }
-                            if ui.button(if c.pinned { "Unpin" } else { "Pin" }).clicked() {
-                                pin = Some(c.id.clone());
-                                ui.close();
-                            }
-                            if ui.button("Delete").clicked() {
-                                delete = Some((c.id.clone(), c.title.clone()));
-                                ui.close();
-                            }
-                        });
                     }
                 }
                 if let Some(key) = fold {

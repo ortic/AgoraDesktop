@@ -158,6 +158,11 @@ pub struct OpenChat {
     pub continue_until: Option<String>,
     /// `/schedule`: label, next, prompt
     pub schedule: Option<Value>,
+    /// a sub-agent's chat: the chat that started it, and what the agent is (see `api::Chat::agent`)
+    pub parent: Option<agora_core::api::ChatParent>,
+    pub agent: Value,
+    /// the answer being written waits for a free place on the server: how many are ahead
+    pub queued: Option<u64>,
 }
 
 /// A tool call this computer ran (the side panel's activity list).
@@ -2061,8 +2066,12 @@ impl App {
                     m.content = ev["content"].as_str().unwrap_or_default().to_string();
                     m.parts = ev["parts"].as_array().cloned().unwrap_or_default();
                 }
+                chat.queued = queued_ahead(&ev["activity"]);
             }
+            // what the answer is busy with while nothing of it shows: of those, the app tells waiting in line
+            "activity" => chat.queued = queued_ahead(&ev["activity"]),
             "text" | "reasoning" | "part" => {
+                chat.queued = None;
                 let Some(m) = chat.messages.iter_mut().rev().find(|m| Some(&m.id) == chat.streaming.as_ref()) else { return };
                 match ev["type"].as_str().unwrap_or_default() {
                     "text" => m.content.push_str(ev["d"].as_str().unwrap_or_default()),
@@ -2083,6 +2092,7 @@ impl App {
                 }
             }
             "done" => {
+                chat.queued = None;
                 if let Some(done) = message(&ev["message"]) {
                     match chat.messages.iter_mut().find(|m| m.id == done.id) {
                         Some(m) => *m = done,
@@ -2108,6 +2118,8 @@ impl App {
         self.s.chat.system_prompt = c.system_prompt.clone().unwrap_or_default();
         self.s.chat.project_id = c.project_id.clone();
         self.s.chat.pinned = c.pinned;
+        self.s.chat.parent = detail.parent.clone();
+        self.s.chat.agent = c.agent.clone();
         self.s.chat.continue_until = c.settings["continueUntil"].as_str().map(String::from);
         self.s.chat.schedule = Some(c.settings["schedule"].clone()).filter(|s| s.is_object());
         if let Some(q) = &detail.queue {
@@ -2124,6 +2136,12 @@ impl App {
     pub fn open_in_browser(&self, path: &str) {
         self.ctx.open_url(egui::OpenUrl::new_tab(format!("{}{path}", self.s.server)));
     }
+}
+
+/// How many answers are ahead of this one, when the server has it wait for a free place
+/// (`{ kind: "queued", ahead }`: it writes as many answers at once as it may).
+pub fn queued_ahead(activity: &Value) -> Option<u64> {
+    (activity["kind"] == "queued").then(|| activity["ahead"].as_u64().unwrap_or(0))
 }
 
 /// A message waiting to be sent when the answer ends.
@@ -2277,6 +2295,14 @@ impl Drop for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_answer_waiting_in_line_says_how_many_are_ahead() {
+        assert_eq!(queued_ahead(&serde_json::json!({ "kind": "queued", "ahead": 2 })), Some(2));
+        assert_eq!(queued_ahead(&serde_json::json!({ "kind": "queued" })), Some(0));
+        assert_eq!(queued_ahead(&serde_json::json!({ "kind": "thinking" })), None);
+        assert_eq!(queued_ahead(&Value::Null), None);
+    }
     use agora_core::api::Chat;
     use serde_json::json;
 
@@ -2297,6 +2323,7 @@ mod tests {
             ],
             live: vec![],
             queue: None,
+            parent: None,
         };
         let ids: Vec<String> = branch(&detail).into_iter().map(|m| m.id).collect();
         assert_eq!(ids, ["u1", "a1", "u2", "a2b"]);

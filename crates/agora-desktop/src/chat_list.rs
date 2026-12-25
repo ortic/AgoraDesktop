@@ -56,6 +56,25 @@ pub fn group<'a>(chats: &[&'a ChatSummary], by: &str, today: NaiveDate) -> Vec<G
     out
 }
 
+/// The chats that are entries of their own: not those of sub-agents, which sit under the chat that
+/// started them (see [`agents_of`]). `matches` is the list's filter; a chat one of whose agents
+/// matches it stays, so that the agent can be shown.
+pub fn top_level(chats: &[ChatSummary], matches: impl Fn(&ChatSummary) -> bool) -> Vec<&ChatSummary> {
+    chats
+        .iter()
+        .filter(|c| c.parent_id.is_none())
+        .filter(|c| matches(c) || chats.iter().any(|k| k.parent_id.as_deref() == Some(c.id.as_str()) && matches(k)))
+        .collect()
+}
+
+/// The sub-agents' chats shown under `parent`: all of them while the person is in that chat or in
+/// one of them (`open`), else only those that want attention (answering, unread, waiting).
+pub fn agents_of<'a>(chats: &'a [ChatSummary], parent: &str, open: Option<&str>, attention: impl Fn(&ChatSummary) -> bool) -> Vec<&'a ChatSummary> {
+    let own = |c: &&ChatSummary| c.parent_id.as_deref() == Some(parent);
+    let here = open == Some(parent) || chats.iter().filter(own).any(|c| open == Some(c.id.as_str()));
+    chats.iter().filter(own).filter(|c| here || attention(c)).collect()
+}
+
 fn day_of(updated_at: &str, today: NaiveDate) -> String {
     let Ok(at) = DateTime::parse_from_rfc3339(updated_at) else { return "Earlier".into() };
     let day = at.with_timezone(&Local).date_naive();
@@ -103,6 +122,26 @@ mod tests {
             chat("e", Some("2"), false, "2026-12-01T12:00:00Z"),
             chat("f", None, false, "2026-10-05T12:00:00Z"),
         ]
+    }
+
+    #[test]
+    fn sub_agents_sit_under_their_chat() {
+        let agent = |id: &str, parent: &str, unread: bool| ChatSummary { id: id.into(), parent_id: Some(parent.into()), unread, ..Default::default() };
+        let mut list = chats();
+        list.extend([agent("a1", "a", false), agent("a2", "a", true), agent("x1", "gone", true)]);
+        let ids = |v: Vec<&ChatSummary>| v.iter().map(|c| c.id.as_str()).collect::<Vec<_>>().join(" ");
+        // never entries of their own; one whose chat isn't in the list isn't shown at all
+        assert_eq!(ids(top_level(&list, |_| true)), "a b c d e f");
+        // a filter keeps the chat one of whose agents matches
+        assert_eq!(ids(top_level(&list, |c| c.unread)), "a");
+        let attention = |c: &ChatSummary| c.unread || c.answering;
+        // elsewhere: only the agents that want attention
+        assert_eq!(ids(agents_of(&list, "a", Some("b"), attention)), "a2");
+        assert_eq!(ids(agents_of(&list, "a", None, attention)), "a2");
+        // in the chat, or in one of its agents: all of them
+        assert_eq!(ids(agents_of(&list, "a", Some("a"), attention)), "a1 a2");
+        assert_eq!(ids(agents_of(&list, "a", Some("a1"), attention)), "a1 a2");
+        assert_eq!(ids(agents_of(&list, "b", Some("b"), attention)), "");
     }
 
     #[test]

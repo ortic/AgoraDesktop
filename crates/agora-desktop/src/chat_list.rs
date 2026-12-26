@@ -1,5 +1,7 @@
 //! How the list of chats is grouped: pinned ones first, then by day or by project, as in the web app.
 
+use std::collections::{HashMap, HashSet};
+
 use agora_core::api::ChatSummary;
 use chrono::{DateTime, Local, NaiveDate};
 
@@ -56,23 +58,70 @@ pub fn group<'a>(chats: &[&'a ChatSummary], by: &str, today: NaiveDate) -> Vec<G
     out
 }
 
-/// The chats that are entries of their own: not those of sub-agents, which sit under the chat that
-/// started them (see [`agents_of`]). `matches` is the list's filter; a chat one of whose agents
-/// matches it stays, so that the agent can be shown.
-pub fn top_level(chats: &[ChatSummary], matches: impl Fn(&ChatSummary) -> bool) -> Vec<&ChatSummary> {
-    chats
-        .iter()
-        .filter(|c| c.parent_id.is_none())
-        .filter(|c| matches(c) || chats.iter().any(|k| k.parent_id.as_deref() == Some(c.id.as_str()) && matches(k)))
-        .collect()
+/// An entry of the list, with the chats of sub-agents shown under it.
+pub struct Entry<'a> {
+    pub chat: &'a ChatSummary,
+    pub agents: Vec<&'a ChatSummary>,
 }
 
-/// The sub-agents' chats shown under `parent`: all of them while the person is in that chat or in
-/// one of them (`open`), else only those that want attention (answering, unread, waiting).
-pub fn agents_of<'a>(chats: &'a [ChatSummary], parent: &str, open: Option<&str>, attention: impl Fn(&ChatSummary) -> bool) -> Vec<&'a ChatSummary> {
-    let own = |c: &&ChatSummary| c.parent_id.as_deref() == Some(parent);
-    let here = open == Some(parent) || chats.iter().filter(own).any(|c| open == Some(c.id.as_str()));
-    chats.iter().filter(own).filter(|c| here || attention(c)).collect()
+/// What the list shows, and why.
+pub struct View<'a> {
+    /// see [`matches`]
+    pub filter: &'a str,
+    pub waiting: &'a HashSet<String>,
+    /// the chat the person is in
+    pub open: Option<&'a str>,
+    pub searching: bool,
+}
+
+/// Whether a chat by itself matches the list's filter.
+fn matches(c: &ChatSummary, filter: &str, waiting: &HashSet<String>) -> bool {
+    match filter {
+        "unread" => c.unread || c.answering || waiting.contains(&c.id),
+        "pinned" => c.pinned,
+        "scheduled" => c.schedule.as_ref().is_some_and(|s| s.is_object()),
+        "waiting" => waiting.contains(&c.id),
+        "answering" => c.answering,
+        _ => true,
+    }
+}
+
+/// The list's entries, as in the web app. The chats of sub-agents (and of theirs) sit under the chat
+/// that started them. The filters about a chat's state go for every chat by itself: only the agents
+/// that match show, and keep the chat above them in the list. Otherwise agents show while the person
+/// is in one of the family, when they want attention, or when a search found them. An agent whose
+/// chat isn't in the list is an entry itself. The open chat always stays.
+pub fn entries<'a>(chats: &'a [ChatSummary], view: &View<'_>) -> Vec<Entry<'a>> {
+    let by_id: HashMap<&str, &ChatSummary> = chats.iter().map(|c| (c.id.as_str(), c)).collect();
+    let root = |mut c: &'a ChatSummary| {
+        for _ in 0..20 {
+            match c.parent_id.as_deref().and_then(|p| by_id.get(p)) {
+                Some(parent) => c = parent,
+                None => break,
+            }
+        }
+        c
+    };
+    let each = matches!(view.filter, "unread" | "waiting" | "answering");
+    let is_match = |c: &ChatSummary| matches(c, view.filter, view.waiting);
+    let wanted = |c: &ChatSummary| view.searching || matches(c, "unread", view.waiting);
+    let family = view.open.and_then(|o| by_id.get(o)).map(|c| root(c).id.as_str());
+    let mut agents: HashMap<&str, Vec<&ChatSummary>> = HashMap::new();
+    for c in chats {
+        let top = root(c).id.as_str();
+        if top != c.id && (view.open == Some(c.id.as_str()) || if each { is_match(c) } else { family == Some(top) || wanted(c) }) {
+            agents.entry(top).or_default().push(c);
+        }
+    }
+    chats
+        .iter()
+        .filter(|c| root(c).id == c.id)
+        .filter_map(|chat| {
+            let agents = agents.remove(chat.id.as_str()).unwrap_or_default();
+            let shown = family == Some(chat.id.as_str()) || (each && !agents.is_empty()) || (is_match(chat) && (chat.parent_id.is_none() || wanted(chat)));
+            shown.then_some(Entry { chat, agents })
+        })
+        .collect()
 }
 
 fn day_of(updated_at: &str, today: NaiveDate) -> String {
@@ -128,20 +177,31 @@ mod tests {
     fn sub_agents_sit_under_their_chat() {
         let agent = |id: &str, parent: &str, unread: bool| ChatSummary { id: id.into(), parent_id: Some(parent.into()), unread, ..Default::default() };
         let mut list = chats();
-        list.extend([agent("a1", "a", false), agent("a2", "a", true), agent("x1", "gone", true)]);
-        let ids = |v: Vec<&ChatSummary>| v.iter().map(|c| c.id.as_str()).collect::<Vec<_>>().join(" ");
-        // never entries of their own; one whose chat isn't in the list isn't shown at all
-        assert_eq!(ids(top_level(&list, |_| true)), "a b c d e f");
-        // a filter keeps the chat one of whose agents matches
-        assert_eq!(ids(top_level(&list, |c| c.unread)), "a");
-        let attention = |c: &ChatSummary| c.unread || c.answering;
-        // elsewhere: only the agents that want attention
-        assert_eq!(ids(agents_of(&list, "a", Some("b"), attention)), "a2");
-        assert_eq!(ids(agents_of(&list, "a", None, attention)), "a2");
+        // a3 was started by a1; the chat of x1 and x2 isn't in the list
+        list.extend([agent("a1", "a", false), agent("a2", "a", true), agent("a3", "a1", false), agent("x1", "gone", true), agent("x2", "gone", false)]);
+        let waiting = HashSet::from(["a3".to_string()]);
+        let none = HashSet::new();
+        let show = |filter: &str, waiting: &HashSet<String>, open: Option<&str>, searching: bool| {
+            let line = |e: Entry<'_>| {
+                let agents: Vec<_> = e.agents.iter().map(|a| a.id.as_str()).collect();
+                if agents.is_empty() { e.chat.id.clone() } else { format!("{}({})", e.chat.id, agents.join(" ")) }
+            };
+            entries(&list, &View { filter, waiting, open, searching }).into_iter().map(line).collect::<Vec<_>>().join(" ")
+        };
+        // elsewhere: only the agents that want attention, also an agent's agent
+        assert_eq!(show("", &none, Some("b"), false), "a(a2) b c d e f x1");
+        assert_eq!(show("", &waiting, None, false), "a(a2 a3) b c d e f x1");
         // in the chat, or in one of its agents: all of them
-        assert_eq!(ids(agents_of(&list, "a", Some("a"), attention)), "a1 a2");
-        assert_eq!(ids(agents_of(&list, "a", Some("a1"), attention)), "a1 a2");
-        assert_eq!(ids(agents_of(&list, "b", Some("b"), attention)), "");
+        assert_eq!(show("", &none, Some("a"), false), "a(a1 a2 a3) b c d e f x1");
+        assert_eq!(show("", &none, Some("a3"), false), "a(a1 a2 a3) b c d e f x1");
+        // the filter goes for the agents too, also in the open chat; an open agent stays
+        assert_eq!(show("unread", &none, None, false), "a(a2) x1");
+        assert_eq!(show("unread", &none, Some("a"), false), "a(a2) x1");
+        assert_eq!(show("unread", &none, Some("a1"), false), "a(a1 a2) x1");
+        assert_eq!(show("waiting", &waiting, None, false), "a(a3)");
+        assert_eq!(show("pinned", &waiting, None, false), "c");
+        // a search shows all it found
+        assert_eq!(show("", &none, None, true), "a(a1 a2 a3) b c d e f x1 x2");
     }
 
     #[test]

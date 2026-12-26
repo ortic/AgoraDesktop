@@ -31,6 +31,14 @@ pub enum Event {
     /// any more.
     Session(Result<(Me, Vec<Model>), (bool, String)>),
     Chats(Result<Vec<ChatSummary>, String>),
+    /// time to load the chat list again
+    ListDue,
+    /// the list loaded again by itself, for this search and project
+    ChatsPolled {
+        search: String,
+        project: String,
+        chats: Option<Vec<ChatSummary>>,
+    },
     Projects(Result<Vec<ProjectSummary>, String>),
     WslDistros(Result<Vec<String>, String>),
     /// The models of the Ollama on this computer, or why they can't be listed.
@@ -634,8 +642,8 @@ impl App {
         };
     }
 
-    /// Every few seconds: which chats wait for the person; now and then the chat list again
-    /// (answers being written, unread ones).
+    /// Every few seconds: which chats wait for the person, and the chat list again (answers being
+    /// written, unread ones, sub-agents that started or ended).
     fn start_polling(&mut self, client: Client) {
         self.poll_stop.store(true, Ordering::SeqCst);
         let stop = Arc::new(AtomicBool::new(false));
@@ -653,8 +661,11 @@ impl App {
                     ctx.request_repaint();
                 }
                 tick += 1;
+                if tick.is_multiple_of(2) {
+                    let _ = tx.send(Event::ListDue);
+                    ctx.request_repaint();
+                }
             }
-            let _ = tick;
         });
     }
 
@@ -700,6 +711,16 @@ impl App {
         let Some(client) = self.client.clone() else { return };
         let (search, project) = (self.s.search.clone(), self.s.project.clone());
         self.spawn(move || Event::Chats(client.chats(&search, Some(&project)).map_err(|e| e.to_string())));
+    }
+
+    /// The list again by itself: nothing is said when that fails.
+    fn poll_chats(&mut self) {
+        let Some(client) = self.client.clone() else { return };
+        let (search, project) = (self.s.search.clone(), self.s.project.clone());
+        self.spawn(move || {
+            let chats = client.chats(&search, Some(&project)).ok();
+            Event::ChatsPolled { search, project, chats }
+        });
     }
 
     pub fn load_projects(&mut self) {
@@ -1635,6 +1656,13 @@ impl App {
             Event::Session(Err((false, e))) => self.s.notice = Some(e),
             Event::Chats(Ok(chats)) => self.s.chats = chats,
             Event::Chats(Err(e)) => self.s.notice = Some(e),
+            Event::ListDue => self.poll_chats(),
+            Event::ChatsPolled { search, project, chats } => {
+                // (not when another search or project was chosen meanwhile)
+                if let Some(chats) = chats.filter(|_| search == self.s.search && project == self.s.project) {
+                    self.s.chats = chats;
+                }
+            }
             Event::WslDistros(found) => self.s.wsl_distros = Some(found),
             Event::OllamaModels(found) => self.s.ollama_models = Some(found),
             Event::ProjectCreated(Ok((made, failed))) => {

@@ -24,7 +24,13 @@ fn attention(ui: &Ui, waits: bool, answering: bool, unread: bool) -> RichText {
 }
 
 /// A group's heading: whether it was clicked (to fold it), and whether its + was.
-fn group_heading(ui: &mut Ui, group: &Group<'_>, folded: bool, waiting: &std::collections::HashSet<String>) -> (bool, bool) {
+fn group_heading(
+    ui: &mut Ui,
+    group: &Group<'_>,
+    agents: &std::collections::HashMap<&str, &[&agora_core::api::ChatSummary]>,
+    folded: bool,
+    waiting: &std::collections::HashSet<String>,
+) -> (bool, bool) {
     let (mut toggle, mut add) = (false, false);
     ui.add_space(4.0);
     ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 22.0), Layout::right_to_left(Align::Center), |ui| {
@@ -35,8 +41,9 @@ fn group_heading(ui: &mut Ui, group: &Group<'_>, folded: bool, waiting: &std::co
             plus.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &hint));
             add = plus.clicked();
         }
-        // folded: whether a chat in it wants attention
-        let any = |f: &dyn Fn(&agora_core::api::ChatSummary) -> bool| folded && group.chats.iter().any(|c| f(c));
+        // folded: whether a chat in it, or an agent's under one, wants attention
+        let under = |c: &agora_core::api::ChatSummary| agents.get(c.id.as_str()).copied().unwrap_or_default();
+        let any = |f: &dyn Fn(&agora_core::api::ChatSummary) -> bool| folded && group.chats.iter().any(|c| f(c) || under(c).iter().any(|k| f(k)));
         let (waits, answering, unread) = (any(&|c| waiting.contains(&c.id)), any(&|c| c.answering), any(&|c| c.unread));
         if waits || answering || unread {
             ui.label(attention(ui, waits, answering, unread));
@@ -162,7 +169,7 @@ impl App {
         ui.horizontal(|ui| {
             let filters = [
                 ("", "All"),
-                ("unread", "Unread"),
+                ("unread", "Unread & active"),
                 ("pinned", "Pinned"),
                 ("scheduled", "Scheduled"),
                 ("waiting", "Waiting for you"),
@@ -228,26 +235,23 @@ impl App {
                 let current = self.s.chat.id.clone();
                 let all = self.s.project.is_empty();
                 let filter = self.s.chat_filter.clone();
+                let searching = !self.s.search.trim().is_empty();
                 // (the chats of sub-agents sit under the chat that started them)
-                let chats: Vec<&agora_core::api::ChatSummary> = chat_list::top_level(&self.s.chats, |c| match filter.as_str() {
-                    "unread" => c.unread || c.answering || self.s.waiting.contains(&c.id),
-                    "pinned" => c.pinned,
-                    "scheduled" => c.schedule.as_ref().is_some_and(|s| s.is_object()),
-                    "waiting" => self.s.waiting.contains(&c.id),
-                    "answering" => c.answering,
-                    _ => true,
-                });
+                let view = chat_list::View { filter: &filter, waiting: &self.s.waiting, open: current.as_deref(), searching };
+                let entries = chat_list::entries(&self.s.chats, &view);
+                let chats: Vec<&agora_core::api::ChatSummary> = entries.iter().map(|e| e.chat).collect();
+                let agents: std::collections::HashMap<&str, &[&agora_core::api::ChatSummary]> =
+                    entries.iter().map(|e| (e.chat.id.as_str(), e.agents.as_slice())).collect();
                 if chats.is_empty() && !self.s.chats.is_empty() {
                     ui.weak("No chats match the filter.");
                 }
                 // the chats of one project: only the days tell them apart
                 let by = if !all && self.s.chat_group == "project" { "" } else { self.s.chat_group.as_str() };
-                let searching = !self.s.search.trim().is_empty();
                 for group in chat_list::group(&chats, by, chrono::Local::now().date_naive()) {
                     if !group.label.is_empty() {
                         // (a search shows all it finds)
                         let folded = !searching && self.s.chat_folded.contains(&group.key);
-                        let (toggle, add) = group_heading(ui, &group, folded, &self.s.waiting);
+                        let (toggle, add) = group_heading(ui, &group, &agents, folded, &self.s.waiting);
                         if toggle && !searching {
                             fold = Some(group.key.clone());
                         }
@@ -259,9 +263,8 @@ impl App {
                         }
                     }
                     for top in group.chats {
-                        let agents =
-                            chat_list::agents_of(&self.s.chats, &top.id, current.as_deref(), |k| k.answering || k.unread || self.s.waiting.contains(&k.id));
-                        for (c, sub) in std::iter::once((top, false)).chain(agents.into_iter().map(|k| (k, true))) {
+                        let under = agents.get(top.id.as_str()).copied().unwrap_or_default();
+                        for (c, sub) in std::iter::once((top, false)).chain(under.iter().map(|k| (*k, true))) {
                             let selected = current.as_deref() == Some(c.id.as_str());
                             let title = if c.pinned && !sub { format!("★ {}", c.title) } else { c.title.clone() };
                             let waits = self.s.waiting.contains(&c.id);

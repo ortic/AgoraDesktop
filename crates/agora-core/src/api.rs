@@ -1,6 +1,8 @@
 //! The Agora server's REST API, as the app uses it: blocking calls, made on worker threads.
 
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
@@ -166,6 +168,28 @@ pub struct ChatDetail {
     pub queue: Option<QueueInfo>,
     /// for a sub-agent's chat: the chat that started it
     pub parent: Option<ChatParent>,
+    /// given back as `?since=`: only the messages that changed since then are sent …
+    pub synced_at: Option<String>,
+    /// … with the id of every message the chat has (only in an answer to `?since=`)
+    pub ids: Option<Vec<String>>,
+}
+
+/// How many chats are kept as the server last sent them.
+const KEPT_CHATS: usize = 10;
+
+/// A chat's messages as the server sent them, and as of when.
+struct KeptChat {
+    id: String,
+    synced_at: String,
+    messages: Vec<Message>,
+}
+
+/// All messages of a chat: those that `changed`, the others from the copy kept here. `None`: one
+/// is in neither (written between the server's two reads).
+fn put_together(kept: &[Message], changed: Vec<Message>, ids: &[String]) -> Option<Vec<Message>> {
+    let mut changed: HashMap<String, Message> = changed.into_iter().map(|m| (m.id.clone(), m)).collect();
+    let kept: HashMap<&str, &Message> = kept.iter().map(|m| (m.id.as_str(), m)).collect();
+    ids.iter().map(|id| changed.remove(id).or_else(|| kept.get(id.as_str()).map(|m| (*m).clone()))).collect()
 }
 
 /// A chat's queue on the server: it sends the messages together when the answer ends.
@@ -291,6 +315,9 @@ pub struct Client {
     agent: ureq::Agent,
     /// without an overall timeout: answers stream for as long as they take
     streaming: ureq::Agent,
+    /// the chats last loaded, newest first: loading one again asks only for what changed. In
+    /// memory only, and gone with the sign-in.
+    kept: Arc<Mutex<VecDeque<Arc<KeptChat>>>>,
 }
 
 fn agent(timeout: Option<Duration>) -> ureq::Agent {
@@ -316,7 +343,13 @@ fn transport(server: &str, e: ureq::Error) -> ApiError {
 
 impl Client {
     pub fn new(server: &str, token: Option<String>) -> Client {
-        Client { server: server.trim_end_matches('/').to_string(), token, agent: agent(Some(Duration::from_secs(60))), streaming: agent(None) }
+        Client {
+            server: server.trim_end_matches('/').to_string(),
+            token,
+            agent: agent(Some(Duration::from_secs(60))),
+            streaming: agent(None),
+            kept: Arc::default(),
+        }
     }
 
     pub fn token(&self) -> Option<&str> {
@@ -479,8 +512,32 @@ impl Client {
         self.get("/projects")
     }
 
+    /// A chat with all its messages. Only what changed since it was last loaded is sent.
     pub fn chat(&self, id: &str) -> ApiResult<ChatDetail> {
-        self.get(&format!("/chats/{id}"))
+        let kept = self.kept.lock().expect("kept chats").iter().find(|k| k.id == id).cloned();
+        let mut detail = match kept {
+            Some(k) => self.chat_since(id, &k)?,
+            None => self.get(&format!("/chats/{id}"))?,
+        };
+        // (a server that doesn't know `since` gives no `syncedAt`)
+        if let Some(synced_at) = detail.synced_at.take() {
+            let now = Arc::new(KeptChat { id: id.to_string(), synced_at, messages: detail.messages.clone() });
+            let mut all = self.kept.lock().expect("kept chats");
+            all.retain(|k| k.id != id);
+            all.push_front(now);
+            all.truncate(KEPT_CHATS);
+        }
+        Ok(detail)
+    }
+
+    fn chat_since(&self, id: &str, kept: &KeptChat) -> ApiResult<ChatDetail> {
+        let since: String = url::form_urlencoded::byte_serialize(kept.synced_at.as_bytes()).collect();
+        let mut detail: ChatDetail = self.get(&format!("/chats/{id}?since={since}"))?;
+        let Some(ids) = detail.ids.take() else { return Ok(detail) };
+        match put_together(&kept.messages, std::mem::take(&mut detail.messages), &ids) {
+            Some(messages) => Ok(ChatDetail { messages, ..detail }),
+            None => self.get(&format!("/chats/{id}")),
+        }
     }
 
     pub fn create_chat(&self, model_id: Option<&str>, project: Option<&str>) -> ApiResult<Chat> {
@@ -637,6 +694,45 @@ mod tests {
         assert!(plain.parent.is_none() && plain.chat.agent.is_null() && plain.chat.parent_chat_id.is_none());
         let nulls: ChatDetail = serde_json::from_value(json!({ "chat": { "id": "a", "agent": null, "parentChatId": null }, "parent": null })).unwrap();
         assert!(nulls.parent.is_none() && nulls.chat.agent.is_null());
+    }
+
+    #[test]
+    fn a_chat_loaded_again_asks_only_for_what_changed() {
+        let msg = |id: &str, text: &str| json!({ "id": id, "content": text });
+        let answers = [
+            json!({ "chat": { "id": "c" }, "syncedAt": "2026-12-29T10:00:00+00:00", "messages": [msg("a", "1"), msg("b", "1"), msg("x", "1")] }),
+            // b changed, d is new, x is gone
+            json!({ "chat": { "id": "c" }, "syncedAt": "T2", "messages": [msg("b", "2"), msg("d", "1")], "ids": ["a", "b", "d"] }),
+            // e is in neither: the whole chat
+            json!({ "chat": { "id": "c" }, "syncedAt": "T3", "messages": [], "ids": ["a", "b", "d", "e"] }),
+            json!({ "chat": { "id": "c" }, "syncedAt": "T4", "messages": [msg("a", "1"), msg("e", "1")] }),
+            // nothing changed
+            json!({ "chat": { "id": "c" }, "syncedAt": "T5", "messages": [], "ids": ["a", "e"] }),
+        ];
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = Client::new(&format!("http://{}", listener.local_addr().unwrap()), None);
+        let server = std::thread::spawn(move || {
+            let mut asked = Vec::new();
+            for a in answers {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut lines = BufReader::new(stream.try_clone().unwrap()).lines().map(|l| l.unwrap());
+                asked.push(lines.next().unwrap().split(' ').nth(1).unwrap().to_string());
+                lines.find(|l| l.is_empty());
+                let body = a.to_string();
+                let head = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n", body.len());
+                std::io::Write::write_all(&mut stream, (head + &body).as_bytes()).unwrap();
+            }
+            asked
+        });
+        let load = || client.chat("c").unwrap().messages.iter().map(|m| format!("{}{}", m.id, m.content)).collect::<Vec<_>>().join(" ");
+        assert_eq!(load(), "a1 b1 x1");
+        assert_eq!(load(), "a1 b2 d1");
+        assert_eq!(load(), "a1 e1");
+        assert_eq!(load(), "a1 e1");
+        assert_eq!(
+            server.join().unwrap(),
+            ["/api/chats/c", "/api/chats/c?since=2026-12-29T10%3A00%3A00%2B00%3A00", "/api/chats/c?since=T2", "/api/chats/c", "/api/chats/c?since=T4"]
+        );
     }
 
     #[test]

@@ -2350,8 +2350,7 @@ mod tests {
                 msg("a2b", Some("u2"), "assistant"),
             ],
             live: vec![],
-            queue: None,
-            parent: None,
+            ..Default::default()
         };
         let ids: Vec<String> = branch(&detail).into_iter().map(|m| m.id).collect();
         assert_eq!(ids, ["u1", "a1", "u2", "a2b"]);

@@ -599,8 +599,9 @@ impl App {
                 } else if !request.detail.trim().is_empty() {
                     theme::code_frame(ui.visuals()).show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        egui::ScrollArea::both().id_salt("approval-detail").max_height(300.0).show(ui, |ui| {
-                            ui.add(egui::Label::new(RichText::new(&request.detail).monospace()).extend());
+                        // wrapped: all of what is allowed is to be seen without scrolling sideways
+                        egui::ScrollArea::vertical().id_salt("approval-detail").max_height(300.0).show(ui, |ui| {
+                            ui.add(egui::Label::new(RichText::new(&request.detail).monospace()).wrap());
                         });
                     });
                 }

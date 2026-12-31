@@ -319,8 +319,21 @@ pub fn show(ui: &mut Ui, id: egui::Id, blocks: &[Block]) {
     }
 }
 
-/// Code with its language and a copy button.
+/// Code with its language and a copy button; long lines scroll sideways.
 pub fn code_block(ui: &mut Ui, id: egui::Id, lang: &str, text: &str) {
+    block(ui, lang, text, |ui, label| {
+        egui::ScrollArea::horizontal().id_salt(id).show(ui, |ui| ui.add(label.extend()));
+    });
+}
+
+/// Like `code_block`, with long lines wrapped: for what the person has to read before allowing it.
+pub fn wrapped_block(ui: &mut Ui, lang: &str, text: &str) {
+    block(ui, lang, text, |ui, label| {
+        ui.add(label.wrap());
+    });
+}
+
+fn block(ui: &mut Ui, lang: &str, text: &str, body: impl FnOnce(&mut Ui, egui::Label)) {
     crate::theme::code_frame(ui.visuals()).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
@@ -331,9 +344,7 @@ pub fn code_block(ui: &mut Ui, id: egui::Id, lang: &str, text: &str) {
                 }
             });
         });
-        egui::ScrollArea::horizontal().id_salt(id).show(ui, |ui| {
-            ui.add(egui::Label::new(RichText::new(text).monospace()).extend());
-        });
+        body(ui, egui::Label::new(RichText::new(text).monospace()));
     });
     ui.add_space(4.0);
 }

@@ -654,7 +654,7 @@ fn ssh_bridge() {
         feature: "bridge".into(),
         connector_id: None,
         tool: "bridge_ssh".into(),
-        input: json!({ "host": "deploy@web-1.example.ts.net", "command": "sudo tee /etc/shop.conf >/dev/null && sudo systemctl restart shop", "stdin": "db = db.example.ts.net\n" }),
+        input: json!({ "host": "deploy@web-1.example.ts.net", "command": "sudo tee /etc/shop.conf >/dev/null && sudo systemctl restart shop && sleep 2 && systemctl is-active shop && curl -fsS https://web-1.example.ts.net/health/with/a/long/path/that/has/no/spaces/at/all/and/goes/on?verbose=true&format=json | jq .status", "stdin": "db = db.example.ts.net\n" }),
         approval: "ask".into(),
     };
     let mut s = state();

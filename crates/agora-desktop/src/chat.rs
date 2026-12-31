@@ -1080,7 +1080,7 @@ fn tool_part(ui: &mut Ui, id: egui::Id, part: &Value, live: bool, show: &mut Sho
         let asking = status == "asking";
         if asking {
             if !open && part["input"].as_object().is_some_and(|o| !o.is_empty()) {
-                markdown::code_block(ui, id.with("ask"), "input", &serde_json::to_string_pretty(&part["input"]).unwrap_or_default());
+                markdown::wrapped_block(ui, "input", &serde_json::to_string_pretty(&part["input"]).unwrap_or_default());
             }
             ui.horizontal(|ui| {
                 if ui.button("Allow").clicked() {
